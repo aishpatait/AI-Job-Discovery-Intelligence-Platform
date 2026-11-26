@@ -5,38 +5,191 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Multi-ATS Finder (Global + India)</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 1240px; margin: 24px auto; padding: 0 16px; color: #111827; background: #f9fafb; }
-    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input, select, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #d1d5db; font-size: 14px; }
-    button { background: #111827; color: #fff; border: none; cursor: pointer; }
-    button.secondary { background: #fff; color: #111827; border: 1px solid #d1d5db; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    select.active-filter { border-color: #2563eb; background: #eff6ff; color: #1e40af; font-weight: 600; box-shadow: 0 0 0 2px rgba(37,99,235,0.15); }
-    input.active-filter { border-color: #2563eb; background: #eff6ff; box-shadow: 0 0 0 2px rgba(37,99,235,0.15); }
-    .filter-summary { font-size: 12px; color: #6b7280; margin-top: 8px; }
-    .filter-summary .chip { display: inline-block; background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-right: 4px; cursor: pointer; }
-    .filter-summary .chip:hover { background: #bfdbfe; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
-    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #e5e7eb; }
-    th { background: #f3f4f6; }
-    a { color: #2563eb; text-decoration: none; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
-    .badge { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; display: inline-block; background: #e5e7eb; color: #1f2937; }
-    .badge-status { background: #e0f2fe; color: #0369a1; font-size: 12px; }
-    .badge-exp { background: #f3e8ff; color: #6b21a8; }
+    :root {
+      color-scheme: light;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #172033;
+      background: #f4f7fb;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+      --ink: #172033;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --surface: #fff;
+      --accent: #3156d3;
+      --accent-dark: #2444b5;
+      --accent-soft: #eef2ff;
+    }
+    * { box-sizing: border-box; }
+    body { max-width: 1480px; margin: 0 auto; padding: 30px 32px 48px; color: var(--ink); }
+    button, input, select { font: inherit; }
+    button {
+      min-height: 40px;
+      padding: 9px 15px;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 650;
+      cursor: pointer;
+      transition: background .15s ease, border-color .15s ease, transform .15s ease;
+    }
+    button:hover:not(:disabled) { background: var(--accent-dark); transform: translateY(-1px); }
+    button.secondary { border-color: #d7dfeb; background: #fff; color: #34415b; }
+    button.secondary:hover:not(:disabled) { border-color: #aebbd0; background: #f8faff; }
+    button:disabled { opacity: .52; cursor: not-allowed; }
+    input, select {
+      width: 100%;
+      min-width: 0;
+      min-height: 40px;
+      padding: 9px 11px;
+      border: 1px solid #d7dfeb;
+      border-radius: 9px;
+      outline: none;
+      background: #fff;
+      color: #172033;
+      font-size: 13px;
+    }
+    input:focus, select:focus { border-color: #8299ed; box-shadow: 0 0 0 3px rgba(49, 86, 211, .12); }
+    input[type="checkbox"] { width: 16px; min-height: 16px; margin: 0; accent-color: var(--accent); }
+    label { color: #44516a; font-size: 12px; font-weight: 600; }
+    .app-header { display: flex; justify-content: space-between; align-items: center; gap: 24px; margin-bottom: 22px; }
+    .app-header h1 { margin: 2px 0 5px; font-size: clamp(24px, 3vw, 32px); letter-spacing: -.04em; }
+    .app-header p { margin: 0; color: var(--muted); font-size: 13px; }
+    .eyebrow { color: var(--accent) !important; font-size: 10px !important; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    .summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .summary-card, .card, .module-panel { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: 0 3px 12px rgba(31, 48, 77, .035); }
+    .summary-card { min-height: 112px; padding: 17px 19px; }
+    .summary-label { display: block; margin-bottom: 12px; color: var(--muted); font-size: 12px; font-weight: 650; }
+    .summary-value { display: block; color: #172033; font-size: 27px; font-weight: 750; letter-spacing: -.035em; line-height: 1.1; }
+    .summary-card:last-child .summary-value { font-size: clamp(18px, 2.1vw, 22px); overflow-wrap: anywhere; }
+    .summary-meta { display: flex; align-items: center; gap: 9px; margin-top: 9px; color: var(--muted); font-size: 11px; }
+    .card { padding: 20px; }
+    .module-panel { margin-bottom: 24px; overflow: hidden; }
+    .module-panel > summary { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 16px 20px; color: var(--ink); cursor: pointer; list-style: none; }
+    .module-panel > summary::-webkit-details-marker { display: none; }
+    .module-panel > summary::after { content: "+"; color: var(--accent); font-size: 22px; font-weight: 400; }
+    .module-panel[open] > summary::after { content: "−"; }
+    .module-panel > summary strong { display: block; font-size: 14px; }
+    .module-panel > summary span { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+    .module-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 0 14px 14px; }
+    .tool-card { min-width: 0; margin: 0; padding: 17px; box-shadow: none; }
+    .tool-card--wide { grid-column: 1 / -1; }
+    .tool-card h2, .panel-heading h2 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
+    .tool-card > p, .panel-heading p { margin: 5px 0 16px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: end; }
+    .field { display: grid; min-width: 0; gap: 6px; }
+    .field--wide { grid-column: 1 / -1; }
+    .control-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 13px; }
+    .check-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+    .check-label { display: inline-flex; align-items: center; gap: 7px; color: #44516a; font-size: 12px; font-weight: 600; }
+    .tool-status { margin-left: auto; }
+    .tabs { display: flex; gap: 7px; padding: 4px; border: 1px solid var(--line); border-radius: 11px; background: #eaf0f8; }
+    .tabs button { min-height: 36px; padding: 8px 15px; border: 0; background: transparent; color: #64748b; }
+    .tabs button.active { background: #fff; color: var(--accent); box-shadow: 0 1px 4px rgba(31, 48, 77, .12); }
+    .workspace { min-width: 0; }
+    .workspace-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 12px; }
+    .workspace-heading h2 { margin: 0; font-size: 17px; }
+    .workspace-heading p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+    .panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 15px; }
+    .panel-heading p { margin-bottom: 0; }
+    .filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 15px; border: 1px solid #e8edf5; border-radius: 11px; background: #f8faff; }
+    .filter-wide { grid-column: span 2; }
+    .filter-actions { display: flex; align-items: end; }
+    .filter-actions button { width: 100%; }
+    .filter-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-height: 20px; margin: 12px 0 2px; color: var(--muted); font-size: 11px; }
+    .filter-summary .chip { display: inline-flex; align-items: center; padding: 4px 9px; border: 1px solid #d9e2f5; border-radius: 999px; background: #eef3ff; color: #3150aa; font-size: 11px; font-weight: 650; cursor: pointer; }
+    .filter-summary .chip:hover { background: #e0e9ff; }
+    .table-scroll { width: 100%; overflow-x: auto; }
+    table { width: 100%; min-width: 760px; margin-top: 14px; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+    th, td { padding: 12px 13px; border-bottom: 1px solid #edf0f5; text-align: left; vertical-align: middle; }
+    th { position: sticky; top: 0; background: #f8faff; color: #65728a; font-size: 10px; font-weight: 750; letter-spacing: .07em; text-transform: uppercase; }
+    tbody tr:hover { background: #fbfcff; }
+    a { color: var(--accent); font-weight: 600; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { color: #52617a; font-size: 11px; }
+    .badge { display: inline-flex; align-items: center; padding: 4px 9px; border-radius: 999px; background: #edf1f7; color: #4a5870; font-size: 10px; font-weight: 700; white-space: nowrap; }
+    .badge-status { background: #edf2ff; color: #3156b5; font-size: 11px; }
+    .badge-exp { background: #f1ebff; color: #6b43a0; }
+    .badge-running { background: #fff4dc; color: #9a6100; }
     .ats-greenhouse { background: #dcfce7; color: #166534; }
     .ats-ashby { background: #ede9fe; color: #5b21b6; }
     .ats-lever { background: #ffedd5; color: #9a3412; }
     .ats-keka, .ats-zohorecruit, .ats-kula, .ats-darwinbox { background: #fef3c7; color: #92400e; }
+    select.active-filter, input.active-filter { border-color: #8199eb; background: #f3f6ff; box-shadow: 0 0 0 2px rgba(49, 86, 211, .1); }
+    .ats-breakdown { margin-top: 8px; }
+    .ats-breakdown summary { color: #58677f; font-size: 11px; font-weight: 650; cursor: pointer; }
+    .breakdown-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+    .empty-state { padding: 30px 12px; color: #8290a5; text-align: center; }
+    @media (max-width: 900px) {
+      body { padding: 24px 20px 36px; }
+      .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      body { padding: 18px 12px 28px; }
+      .app-header { align-items: flex-start; }
+      .summary-grid { grid-template-columns: 1fr; gap: 9px; }
+      .summary-card { min-height: 90px; }
+      .module-grid { grid-template-columns: 1fr; padding: 0 9px 9px; }
+      .tool-card--wide { grid-column: auto; }
+      .workspace-heading { align-items: flex-start; flex-direction: column; }
+      .filters { grid-template-columns: 1fr; }
+      .filter-wide { grid-column: auto; }
+      .card { padding: 14px; }
+      .panel-heading { align-items: flex-start; }
+      .module-panel > summary { padding: 14px; }
+    }
   </style>
 </head>
 <body>
-  <h2>Multi-ATS Company & Job Finder (Global + India)</h2>
+  <header class="app-header">
+    <div>
+      <p class="eyebrow">Recruiting intelligence</p>
+      <h1>Talent Search Workspace</h1>
+      <p>Discover companies and review live opportunities across ATS and job sources.</p>
+    </div>
+    <button class="primary" type="button" onclick="exportExcel()">Export Excel (.xlsx)</button>
+  </header>
 
-  <div class="card">
-    <div class="row">
-      <select id="crawlAts">
+  <section class="summary-grid" aria-label="Workspace summary">
+    <article class="summary-card">
+      <span class="summary-label">Total Companies</span>
+      <strong id="statCompanies" class="summary-value">—</strong>
+      <span class="summary-meta">Across all connected sources</span>
+    </article>
+    <article class="summary-card">
+      <span class="summary-label">Total Live Jobs</span>
+      <strong id="statJobs" class="summary-value">—</strong>
+      <span class="summary-meta">Currently stored in the workspace</span>
+    </article>
+    <article class="summary-card">
+      <span class="summary-label">Last Sync / Scraper Status</span>
+      <strong id="lastSyncText" class="summary-value">Loading…</strong>
+      <span class="summary-meta"><span id="statusText" class="badge badge-status" aria-live="polite">Loading status</span></span>
+      <details class="ats-breakdown">
+        <summary>Company counts by ATS</summary>
+        <div id="atsBreakdown" class="breakdown-badges"><span class="badge">No companies indexed</span></div>
+      </details>
+    </article>
+  </section>
+
+  <details class="module-panel">
+    <summary>
+      <div>
+        <strong>Scraper &amp; source tools</strong>
+        <span>Configure discovery, syncs, and enrichment. These controls are collapsed to keep results in focus.</span>
+      </div>
+      <span>5 modules</span>
+    </summary>
+    <div class="module-grid">
+      <section class="card tool-card">
+        <h2>ATS Discovery</h2>
+        <p>Find company boards through Common Crawl and the Wayback Machine.</p>
+        <div class="field-grid">
+          <div class="field">
+            <label for="crawlAts">ATS platform</label>
+            <select id="crawlAts">
         <option value="india">Indian ATS (Keka + Zoho + Kula + Darwinbox)</option>
         <option value="all">All 14 ATS Boards</option>
         <option value="keka">Keka (India)</option>
@@ -54,86 +207,158 @@
         <option value="breezy">Breezy HR</option>
         <option value="teamtailor">Teamtailor</option>
       </select>
-      <select id="source">
+          </div>
+          <div class="field">
+            <label for="source">Discovery source</label>
+            <select id="source">
         <option value="both">Common Crawl + Wayback</option>
         <option value="commoncrawl">Common Crawl only</option>
         <option value="wayback">Wayback only</option>
       </select>
-      <input id="limit" type="number" value="2000" min="100" max="20000" step="500" style="width: 95px;" />
-      <label><input id="deep" type="checkbox" /> Deep Crawl</label>
-      <input id="prefixes" type="text" value="e-m" placeholder="e.g. e-m, n-z, 0-9" style="width: 150px;" />
-      <button id="discoverBtn" onclick="startDiscovery()">Discover Companies</button>
-      <button class="secondary" type="button" onclick="exportExcel()">Export Excel (.xlsx)</button>
-      <span id="statusText" class="badge badge-status">Idle</span>
-    </div>
-  </div>
+          </div>
+          <div class="field">
+            <label for="limit">Result limit</label>
+            <input id="limit" type="number" value="2000" min="100" max="20000" step="500" />
+          </div>
+          <div class="field">
+            <label for="prefixes">Company prefix range</label>
+            <input id="prefixes" type="text" value="e-m" placeholder="e.g. e-m, n-z, 0-9" />
+          </div>
+        </div>
+        <div class="control-row">
+          <label class="check-label"><input id="deep" type="checkbox" /> Deep crawl</label>
+          <button id="discoverBtn" type="button" onclick="startDiscovery()">Discover Companies</button>
+        </div>
+      </section>
 
-  <div class="card">
-    <h3>Freehire Module</h3>
-    <div class="row">
-      <input id="fhQuery" placeholder="Keyword (optional)" />
-      <input id="fhCountry" value="IN" maxlength="3" style="width: 75px;" title="Country code" />
-      <label><input id="fhRemote" type="checkbox" /> Remote only</label>
-      <input id="fhLimit" type="number" value="100" min="1" max="500" style="width: 95px;" title="Maximum jobs (up to 500)" />
-      <button id="fhBtn" type="button" onclick="syncFreehire()">Fetch from Freehire</button>
-      <span id="fhStatus" class="badge badge-status">Idle</span>
-    </div>
-  </div>
+      <section class="card tool-card">
+        <h2>Freehire</h2>
+        <p>Fetch jobs from the Freehire source.</p>
+        <div class="field-grid">
+          <div class="field">
+            <label for="fhQuery">Keyword</label>
+            <input id="fhQuery" placeholder="Optional" />
+          </div>
+          <div class="field">
+            <label for="fhCountry">Country code</label>
+            <input id="fhCountry" value="IN" maxlength="3" />
+          </div>
+          <div class="field">
+            <label for="fhLimit">Maximum jobs</label>
+            <input id="fhLimit" type="number" value="100" min="1" max="500" title="Maximum jobs (up to 500)" />
+          </div>
+        </div>
+        <div class="control-row">
+          <label class="check-label"><input id="fhRemote" type="checkbox" /> Remote only</label>
+          <button id="fhBtn" type="button" onclick="syncFreehire()">Fetch from Freehire</button>
+          <span id="fhStatus" class="badge badge-status tool-status">Idle</span>
+        </div>
+      </section>
 
-  <div class="card">
-    <h3>Extra Free Sources (JobSpy / ATS-Scrapers / RemoteOK / Arbeitnow)</h3>
-    <div class="row">
-      <select id="exSource">
+      <section class="card tool-card">
+        <h2>Extra Free Sources</h2>
+        <p>Search JobSpy, ATS-Scrapers, RemoteOK, or Arbeitnow.</p>
+        <div class="field-grid">
+          <div class="field field--wide">
+            <label for="exSource">Source</label>
+            <select id="exSource">
         <option value="jobspy">JobSpy (Naukri / LinkedIn / Indeed)</option>
         <option value="ats_scrapers">ATS-Scrapers Dataset</option>
         <option value="all_json">RemoteOK + Arbeitnow (No Auth)</option>
         <option value="remoteok">RemoteOK Only</option>
         <option value="arbeitnow">Arbeitnow Only</option>
       </select>
-      <input id="exSites" value="naukri,linkedin,indeed" placeholder="naukri,linkedin,indeed" style="width: 205px;" title="JobSpy sites: naukri, linkedin, indeed, glassdoor" />
-      <input id="exQuery" value="AI Engineer" placeholder="Keyword" />
-      <input id="exLoc" value="India" placeholder="Location" style="width: 125px;" />
-      <input id="exHours" type="number" value="72" min="1" max="720" style="width: 75px;" title="JobSpy age in hours" />
-      <label><input id="exRemote" type="checkbox" /> Remote only</label>
-      <input id="exLimit" type="number" value="50" min="10" max="300" style="width: 75px;" />
-      <button id="exBtn" type="button" onclick="syncExtra()">Fetch Extra Jobs</button>
-      <span id="exStatus" class="badge badge-status">Idle</span>
-    </div>
-  </div>
+          </div>
+          <div class="field">
+            <label for="exSites">Sites</label>
+            <input id="exSites" value="naukri,linkedin,indeed" placeholder="naukri,linkedin,indeed" title="JobSpy sites: naukri, linkedin, indeed, glassdoor" />
+          </div>
+          <div class="field">
+            <label for="exQuery">Keyword</label>
+            <input id="exQuery" value="AI Engineer" placeholder="Keyword" />
+          </div>
+          <div class="field">
+            <label for="exLoc">Location</label>
+            <input id="exLoc" value="India" placeholder="Location" />
+          </div>
+          <div class="field">
+            <label for="exHours">Job age (hours)</label>
+            <input id="exHours" type="number" value="72" min="1" max="720" title="JobSpy age in hours" />
+          </div>
+          <div class="field">
+            <label for="exLimit">Result limit</label>
+            <input id="exLimit" type="number" value="50" min="10" max="300" />
+          </div>
+        </div>
+        <div class="control-row">
+          <label class="check-label"><input id="exRemote" type="checkbox" /> Remote only</label>
+          <button id="exBtn" type="button" onclick="syncExtra()">Fetch Extra Jobs</button>
+          <span id="exStatus" class="badge badge-status tool-status">Idle</span>
+        </div>
+      </section>
 
-  <div class="card">
-    <h3>Remote Job Boards (Himalayas / Remotive)</h3>
-    <div class="row">
-      <select id="boardsSource">
+      <section class="card tool-card">
+        <h2>Remote Job Boards</h2>
+        <p>Fetch listings from Himalayas and Remotive.</p>
+        <div class="field-grid">
+          <div class="field">
+            <label for="boardsSource">Source</label>
+            <select id="boardsSource">
         <option value="both">Both sources</option>
         <option value="himalayas">Himalayas</option>
         <option value="remotive">Remotive</option>
       </select>
-      <input id="boardsQuery" placeholder="Keyword (e.g. AI Engineer)" />
-      <input id="boardsCountry" value="IN" style="width: 75px;" title="Country code" />
-      <label><input id="boardsWorldwide" type="checkbox" checked /> Worldwide</label>
-      <input id="boardsLimit" type="number" value="100" min="10" max="300" style="width: 85px;" title="Maximum jobs per source (10-300)" />
-      <button id="boardsBtn" type="button" onclick="syncBoards()">Fetch Jobs</button>
-      <span id="boardsStatus" class="badge badge-status">Idle</span>
-    </div>
-  </div>
+          </div>
+          <div class="field">
+            <label for="boardsQuery">Keyword</label>
+            <input id="boardsQuery" placeholder="e.g. AI Engineer" />
+          </div>
+          <div class="field">
+            <label for="boardsCountry">Country code</label>
+            <input id="boardsCountry" value="IN" title="Country code" />
+          </div>
+          <div class="field">
+            <label for="boardsLimit">Maximum jobs per source</label>
+            <input id="boardsLimit" type="number" value="100" min="10" max="300" title="Maximum jobs per source (10-300)" />
+          </div>
+        </div>
+        <div class="control-row">
+          <label class="check-label"><input id="boardsWorldwide" type="checkbox" checked /> Worldwide</label>
+          <button id="boardsBtn" type="button" onclick="syncBoards()">Fetch Jobs</button>
+          <span id="boardsStatus" class="badge badge-status tool-status">Idle</span>
+        </div>
+      </section>
 
-  <div class="card">
-    <h3>Direct AI Career Pages (Non-ATS)</h3>
-    <div class="row">
-      <label><input id="directSourceYc" type="checkbox" checked /> YC AI Startups</label>
-      <label><input id="directSourceHn" type="checkbox" checked /> HN Hiring</label>
-      <label><input id="directSourceDotai" type="checkbox" checked /> .ai Domains</label>
-      <input id="directLimit" type="number" value="150" min="20" max="1000" style="width: 85px;" title="Maximum companies to check (20-1000)" />
-      <button id="directBtn" type="button" onclick="syncDirect()">Find Direct Career Pages</button>
-      <label><input id="directAuto" type="checkbox" onchange="setDirectAuto()" /> Auto-discover every</label>
-      <input id="directInterval" type="number" value="12" min="1" max="168" style="width: 65px;" />
-      <span>hrs</span>
-      <span id="directStatus" class="badge badge-status">Idle</span>
-    </div>
-    <div class="row" style="margin-top: 12px;">
-      <strong>Enrich Existing DB Companies</strong>
-      <select id="enrichAts">
+      <section class="card tool-card tool-card--wide">
+        <h2>Direct AI Career Pages</h2>
+        <p>Find non-ATS career pages from startup, hiring, and .ai-domain sources.</p>
+        <div class="field-grid">
+          <div class="field field--wide">
+            <label>Discovery sources</label>
+            <div class="check-row">
+              <label class="check-label"><input id="directSourceYc" type="checkbox" checked /> YC AI Startups</label>
+              <label class="check-label"><input id="directSourceHn" type="checkbox" checked /> HN Hiring</label>
+              <label class="check-label"><input id="directSourceDotai" type="checkbox" checked /> .ai Domains</label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="directLimit">Company limit</label>
+            <input id="directLimit" type="number" value="150" min="20" max="1000" title="Maximum companies to check (20-1000)" />
+          </div>
+          <div class="field">
+            <label for="directInterval">Auto-discover interval (hours)</label>
+            <input id="directInterval" type="number" value="12" min="1" max="168" />
+          </div>
+        </div>
+        <div class="control-row">
+          <label class="check-label"><input id="directAuto" type="checkbox" onchange="setDirectAuto()" /> Enable auto-discovery</label>
+          <button id="directBtn" type="button" onclick="syncDirect()">Find Direct Career Pages</button>
+          <span id="directStatus" class="badge badge-status tool-status">Idle</span>
+        </div>
+        <div class="field-grid" style="margin-top: 18px; padding-top: 17px; border-top: 1px solid var(--line);">
+          <div class="field">
+            <label for="enrichAts">Enrich existing companies</label>
+            <select id="enrichAts">
         <option value="all">All Saved Companies</option>
         <option value="naukri">Naukri</option>
         <option value="linkedin">LinkedIn</option>
@@ -146,20 +371,46 @@
         <option value="remoteok">RemoteOK</option>
         <option value="arbeitnow">Arbeitnow</option>
       </select>
-      <input id="enrichLimit" type="number" value="100" min="10" max="1000" style="width: 80px;" />
-      <label><input id="enrichScrapeJobs" type="checkbox" checked /> Also scrape AI jobs</label>
-      <button id="enrichBtn" type="button" onclick="enrichDbCompanies()">Find Career Pages for DB Companies</button>
+          </div>
+          <div class="field">
+            <label for="enrichLimit">Company limit</label>
+            <input id="enrichLimit" type="number" value="100" min="10" max="1000" />
+          </div>
+          <div class="field field--wide">
+            <div class="control-row" style="margin-top: 0;">
+              <label class="check-label"><input id="enrichScrapeJobs" type="checkbox" checked /> Also scrape AI jobs</label>
+              <button id="enrichBtn" type="button" onclick="enrichDbCompanies()">Find Career Pages for DB Companies</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </details>
+
+  <main class="workspace">
+    <div class="workspace-heading">
+      <div>
+        <h2>Browse your workspace</h2>
+        <p>Search companies or filter the latest live roles.</p>
+      </div>
+      <div class="tabs" role="tablist" aria-label="Workspace view">
+        <button id="tabCompanies" class="active" role="tab" aria-selected="true" onclick="switchTab('companies')">Companies</button>
+        <button id="tabJobs" role="tab" aria-selected="false" onclick="switchTab('jobs')">Live Jobs</button>
+      </div>
     </div>
   </div>
 
-  <div class="tabs">
-    <button id="tabCompanies" onclick="switchTab('companies')">Companies</button>
-    <button id="tabJobs" class="secondary" onclick="switchTab('jobs')">Live Jobs</button>
-  </div>
-
-  <div id="companiesView" class="card">
-    <div class="row">
-      <select id="companyAtsFilter" onchange="loadCompanies()">
+    <section id="companiesView" class="card data-panel">
+      <div class="panel-heading">
+        <div>
+          <h2>Companies</h2>
+          <p>Search discovered organizations and their active boards.</p>
+        </div>
+      </div>
+      <div class="filters">
+        <div class="field">
+          <label for="companyAtsFilter">ATS or source</label>
+          <select id="companyAtsFilter" onchange="loadCompanies()">
         <option value="all">All ATS</option>
         <option value="india">Indian ATS Only</option>
         <option value="freehire">Freehire (Aggregator)</option>
@@ -188,18 +439,36 @@
         <option value="breezy">Breezy HR</option>
         <option value="teamtailor">Teamtailor</option>
       </select>
-      <input id="companySearch" placeholder="Search company name or slug..." oninput="loadCompanies()" style="flex: 1;" />
-      <input id="minJobs" type="number" value="0" min="0" oninput="loadCompanies()" style="width: 95px;" title="Min open jobs" />
-    </div>
-    <table>
-      <thead><tr><th>ATS</th><th>Company</th><th>Token</th><th>Jobs</th><th>Careers Page</th><th>Direct Careers</th></tr></thead>
-      <tbody id="companiesBody"></tbody>
-    </table>
-  </div>
+        </div>
+        <div class="field filter-wide">
+          <label for="companySearch">Search companies</label>
+          <input id="companySearch" placeholder="Company name or slug" oninput="loadCompanies()" />
+        </div>
+        <div class="field">
+          <label for="minJobs">Minimum open jobs</label>
+          <input id="minJobs" type="number" value="0" min="0" oninput="loadCompanies()" title="Min open jobs" />
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>ATS</th><th>Company</th><th>Token</th><th>Jobs</th><th>Careers Page</th><th>Direct Careers</th></tr></thead>
+          <tbody id="companiesBody"></tbody>
+        </table>
+      </div>
+    </section>
 
-  <div id="jobsView" class="card" style="display: none;">
-    <div class="row">
-      <select id="jobAtsFilter" onchange="loadJobs()">
+    <section id="jobsView" class="card data-panel" style="display: none;">
+      <div class="panel-heading">
+        <div>
+          <h2>Live Jobs</h2>
+          <p>Refine roles by source, experience, location, and keywords.</p>
+        </div>
+        <button class="secondary" type="button" onclick="resetJobFilters()">Reset filters</button>
+      </div>
+      <div class="filters">
+        <div class="field">
+          <label for="jobAtsFilter">ATS or source</label>
+          <select id="jobAtsFilter" onchange="loadJobs()">
         <option value="all">All ATS</option>
         <option value="india">Indian ATS Only</option>
         <option value="freehire">Freehire (Aggregator)</option>
@@ -227,7 +496,10 @@
         <option value="breezy">Breezy HR</option>
         <option value="teamtailor">Teamtailor</option>
       </select>
-      <select id="jobRoleFilter" onchange="loadJobs()">
+        </div>
+        <div class="field">
+          <label for="jobRoleFilter">Role category</label>
+          <select id="jobRoleFilter" onchange="loadJobs()">
         <option value="target_all" selected>All AI + GenAI + ML + FDE</option>
         <option value="genai_agentic">GenAI / Agentic AI / LLM</option>
         <option value="ml_nlp">ML / AI / NLP</option>
@@ -236,15 +508,20 @@
         <option value="intern">Internships / Fresher</option>
         <option value="all">All Roles (Unfiltered)</option>
       </select>
-      <select id="jobExpFilter" onchange="loadJobs()">
+        </div>
+        <div class="field">
+          <label for="jobExpFilter">Experience</label>
+          <select id="jobExpFilter" onchange="loadJobs()">
         <option value="all">All Experience</option>
-        <option value="0-1">0-1 yrs</option>
-        <option value="1-2">1-2 yrs</option>
-        <option value="2-3">2-3 yrs</option>
-        <option value="3+">3+ yrs</option>
+        <option value="under5">Experience &lt; 5 years</option>
+        <option value="over5">Experience &gt; 5 years</option>
+        <option value="unspecified">Unspecified</option>
       </select>
-      <input id="jobLocation" list="locOptions" placeholder="Location (e.g. India, Pune, Remote)" oninput="loadJobs()" style="width: 210px;" />
-      <datalist id="locOptions">
+        </div>
+        <div class="field">
+          <label for="jobLocation">Location</label>
+          <input id="jobLocation" list="locOptions" placeholder="e.g. India, Pune, Remote" oninput="loadJobs()" />
+          <datalist id="locOptions">
         <option value="India"></option>
         <option value="Bengaluru"></option>
         <option value="Bangalore"></option>
@@ -257,7 +534,10 @@
         <option value="Chennai"></option>
         <option value="Remote"></option>
       </datalist>
-      <select id="jobRemoteFilter" onchange="loadJobs()">
+        </div>
+        <div class="field">
+          <label for="jobRemoteFilter">Work arrangement</label>
+          <select id="jobRemoteFilter" onchange="loadJobs()">
         <option value="all">All Locations</option>
         <option value="remote_any">Any Remote</option>
         <option value="remote_india">Remote — India</option>
@@ -267,16 +547,25 @@
         <option value="remote_flexible">Remote — Flexible / Hybrid</option>
         <optgroup id="dynamicRemoteGroup" label="Other Discovered Remote Types"></optgroup>
       </select>
-      <input id="jobExcludeLoc" placeholder="Exclude regions (e.g. United States, UK, Poland, Spain)" oninput="saveExcludeAndLoad()" style="min-width: 220px;" />
-      <input id="jobQuery" placeholder="Extra keyword (e.g. LangGraph, Python)" oninput="loadJobs()" style="flex: 1; min-width: 180px;" />
-      <button class="secondary" type="button" onclick="resetJobFilters()" style="font-size: 12px; padding: 6px 10px;">✕ Reset</button>
-    </div>
-    <div id="jobFilterSummary" class="filter-summary"></div>
-    <table>
-      <thead><tr><th>ATS</th><th>Company</th><th>Role</th><th>Experience</th><th>Location</th><th>Apply</th></tr></thead>
-      <tbody id="jobsBody"></tbody>
-    </table>
-  </div>
+        </div>
+        <div class="field filter-wide">
+          <label for="jobExcludeLoc">Exclude locations</label>
+          <input id="jobExcludeLoc" placeholder="Comma-separated regions, e.g. United States, UK" oninput="saveExcludeAndLoad()" />
+        </div>
+        <div class="field filter-wide">
+          <label for="jobQuery">Keyword</label>
+          <input id="jobQuery" placeholder="Role or skill, e.g. LangGraph, Python" oninput="loadJobs()" />
+        </div>
+      </div>
+      <div id="jobFilterSummary" class="filter-summary"></div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>ATS</th><th>Company</th><th>Role</th><th>Experience</th><th>Location</th><th>Apply</th></tr></thead>
+          <tbody id="jobsBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
 
   <script>
     let currentTab = "companies";
@@ -288,8 +577,10 @@
       currentTab = tab;
       document.getElementById("companiesView").style.display = tab === "companies" ? "block" : "none";
       document.getElementById("jobsView").style.display = tab === "jobs" ? "block" : "none";
-      document.getElementById("tabCompanies").className = tab === "companies" ? "" : "secondary";
-      document.getElementById("tabJobs").className = tab === "jobs" ? "" : "secondary";
+      document.getElementById("tabCompanies").className = tab === "companies" ? "active" : "";
+      document.getElementById("tabJobs").className = tab === "jobs" ? "active" : "";
+      document.getElementById("tabCompanies").setAttribute("aria-selected", String(tab === "companies"));
+      document.getElementById("tabJobs").setAttribute("aria-selected", String(tab === "jobs"));
       tab === "companies" ? loadCompanies() : loadJobs();
     }
 
@@ -564,15 +855,36 @@
 
     async function pollStatus(refreshRemoteTypesOnComplete = true) {
       const s = await (await fetch("/api/status")).json();
+      document.getElementById("statCompanies").textContent = Number(s.db_companies || 0).toLocaleString();
+      document.getElementById("statJobs").textContent = Number(s.db_jobs || 0).toLocaleString();
+      const lastSync = s.last_sync ? new Date(s.last_sync) : null;
+      document.getElementById("lastSyncText").textContent = lastSync && !Number.isNaN(lastSync.getTime())
+        ? lastSync.toLocaleString()
+        : "No sync yet";
+      const atsBreakdown = document.getElementById("atsBreakdown");
+      const sourceCounts = Object.entries(s.by_ats || {});
+      const badges = sourceCounts.map(([ats, count]) => {
+        const item = document.createElement("span");
+        item.className = "badge";
+        item.textContent = `${ats}: ${Number(count).toLocaleString()}`;
+        return item;
+      });
+      if (!badges.length) {
+        const empty = document.createElement("span");
+        empty.className = "badge";
+        empty.textContent = "No companies indexed";
+        badges.push(empty);
+      }
+      atsBreakdown.replaceChildren(...badges);
       document.getElementById("discoverBtn").disabled = s.running;
+      document.getElementById("statusText").classList.toggle("badge-running", s.running);
       if (s.running) {
         document.getElementById("statusText").textContent =
-          `${s.stage} | Found: ${s.tokens_found} | Checked: ${s.verified_checked} | Active: ${s.active_companies}`;
+          `${s.stage} · ${s.tokens_found} found · ${s.verified_checked} checked`;
         setTimeout(() => pollStatus(refreshRemoteTypesOnComplete), 2000);
       } else {
-        const b = Object.entries(s.by_ats || {}).map(([k, v]) => `${k}: ${v}`).join(", ");
         document.getElementById("statusText").textContent =
-          `Saved: ${s.db_companies} companies (${b || "0"}), ${s.db_jobs} jobs (${s.stage})`;
+          s.error ? `${s.stage}: ${s.error}` : `${s.stage} · ${s.active_companies} active`;
         if (refreshRemoteTypesOnComplete) refreshRemoteTypes();
         currentTab === "companies" ? loadCompanies() : loadJobs();
       }
@@ -590,9 +902,15 @@
 
     function highlightActiveFilters() {
       const ids = ["jobAtsFilter", "jobRoleFilter", "jobExpFilter", "jobRemoteFilter"];
+      const defaults = {
+        jobAtsFilter: "all",
+        jobRoleFilter: "target_all",
+        jobExpFilter: "all",
+        jobRemoteFilter: "all"
+      };
       ids.forEach(id => {
         const el = document.getElementById(id);
-        el.classList.toggle("active-filter", el.value !== "all");
+        el.classList.toggle("active-filter", el.value !== defaults[id]);
       });
       const locEl = document.getElementById("jobLocation");
       locEl.classList.toggle("active-filter", locEl.value.trim() !== "");
@@ -606,7 +924,7 @@
       const atsEl = document.getElementById("jobAtsFilter");
       if (atsEl.value !== "all") chips.push({ label: `ATS: ${atsEl.options[atsEl.selectedIndex].text}`, reset: () => { atsEl.value = "all"; loadJobs(); } });
       const roleEl = document.getElementById("jobRoleFilter");
-      if (roleEl.value !== "all") chips.push({ label: `Role: ${roleEl.options[roleEl.selectedIndex].text}`, reset: () => { roleEl.value = "all"; loadJobs(); } });
+      if (roleEl.value !== "all" && roleEl.value !== "target_all") chips.push({ label: `Role: ${roleEl.options[roleEl.selectedIndex].text}`, reset: () => { roleEl.value = "all"; loadJobs(); } });
       const expEl = document.getElementById("jobExpFilter");
       if (expEl.value !== "all") chips.push({ label: `Exp: ${expEl.options[expEl.selectedIndex].text}`, reset: () => { expEl.value = "all"; loadJobs(); } });
       const remoteEl = document.getElementById("jobRemoteFilter");

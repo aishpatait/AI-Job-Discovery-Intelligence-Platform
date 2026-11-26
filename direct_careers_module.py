@@ -5,6 +5,7 @@ import hashlib
 import html
 import ipaddress
 import json
+import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -18,9 +19,19 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from freehire_module import _experience_fields
 
 DB_PATH = "ats_finder.db"
+WAYBACK_CDX_URL = "https://web.archive.org/cdx/search/cdx"
+WAYBACK_HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "ATS-Project-Fetcher/1.0 (+https://github.com/local/ats-project)",
+}
 DEFAULT_SOURCES = "yc,hn,dotai"
 CAREER_PATHS = ("/careers", "/jobs", "/join-us")
 CAREER_LINK_TERMS = ("career", "jobs", "hiring", "join-us")
+NON_JOB_PATHS = {
+    "blog", "blogs", "news", "press", "press-releases", "customers",
+    "customer", "case-studies", "product", "products", "solutions",
+}
+IGNORED_PAGE_TAGS = {"script", "style", "noscript", "svg", "header", "nav", "footer"}
 SUPPORTED_ATS_DOMAINS = (
     "greenhouse.io", "ashbyhq.com", "lever.co", "smartrecruiters.com",
     "workable.com", "recruitee.com", "keka.com", "zohorecruit.in",
@@ -59,6 +70,38 @@ _AI_TEXT_PATTERN = re.compile(
     re.I,
 )
 _RAW_URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.I)
+_JOB_PATH_SEGMENTS = {
+    "job", "jobs", "career", "careers", "position", "positions",
+    "opening", "openings", "role", "roles",
+}
+_JOB_PATH_PLACEHOLDERS = {"jobs", "careers", "positions", "openings", "roles", "all"}
+_JOB_ID_RE = re.compile(r"(?:\d{3,}|[0-9a-f]{8}-[0-9a-f-]{20,})", re.I)
+_JOB_TITLE_RE = re.compile(
+    r"\b(?:engineer|developer|researcher|scientist|manager|lead|architect|"
+    r"intern|analyst|specialist|designer|director|vp|head\s+of|executive|"
+    r"recruiter|consultant|coordinator|representative|administrator|officer|"
+    r"accountant|technician|operator|counsel)\b",
+    re.I,
+)
+_JOB_CODE_RE = re.compile(r"[{}]|\bfunction\b|\bconst\s|\bvar\s|\bdocument\.|=>", re.I)
+_MARKETING_TITLE_RE = re.compile(
+    r"\b(?:humans?\s+of|our\s+(?:mission|story|product|solutions?)|meet\s+the\s+team|"
+    r"join\s+(?:us|our\s+team)|we(?:'re|\s+are)\s+looking\s+for|learn\s+more|read\s+more|"
+    r"discover\s+our|explore\s+our|trusted\s+by|help\s+us\s+build|supercharge|"
+    r"next[- ]generation|pre[- ]built|smarter\s+workflows|on[- ]demand|ready\s+to\s+deploy|"
+    r"at\s+AI\s+speed|surrogate\s+models|access\s+elastic\s+compute|"
+    r"build\s*(?:&|and)\s*deploy)\b|embed\s+.{1,60}\s+into|"
+    r"\b(?:will|would|can)\s+(?:help|build|deploy|transform|make|empower|accelerate|"
+    r"approve|power|scale|change|deliver)\b",
+    re.I,
+)
+_JOB_METADATA_RE = re.compile(
+    r"\b(?:apply(?:\s+now)?|full[- ]time|part[- ]time|remote|hybrid|on[- ]site|"
+    r"united\s+states|new\s+york\s+city|washington\s+d\.?c\.?|s(?:[ãa]|.{1,2})o\s+paulo|"
+    r"new\s+remote|mumbai|bengaluru|bangalore|hyderabad|north\s+america|paris|us)\b",
+    re.I,
+)
+_logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/direct", tags=["direct_careers"])
 sync_state: dict[str, Any] = {
@@ -79,35 +122,90 @@ class _PageParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.anchors: list[tuple[str, str]] = []
+        self.embedded_urls: list[str] = []
         self.jsonld: list[str] = []
         self.text_parts: list[str] = []
+        self.title_parts: list[str] = []
         self._anchor_href: str | None = None
         self._anchor_text: list[str] = []
+        self._anchor_primary_text: list[str] = []
+        self._anchor_primary_tag: str | None = None
+        self._anchor_has_primary = False
+        self._blocked_tags: list[str] = []
         self._script_parts: list[str] | None = None
+        self._in_title = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
         attrs_dict = {key.lower(): value or "" for key, value in attrs}
-        if tag.lower() == "a":
+        if self._blocked_tags:
+            if tag in IGNORED_PAGE_TAGS:
+                self._blocked_tags.append(tag)
+            return
+        if tag in IGNORED_PAGE_TAGS:
+            self._blocked_tags.append(tag)
+            if tag == "script" and attrs_dict.get("type", "").lower().startswith("application/ld+json"):
+                self._script_parts = []
+            return
+        if tag == "a":
             self._anchor_href = attrs_dict.get("href", "")
             self._anchor_text = []
-        elif tag.lower() == "script" and attrs_dict.get("type", "").lower().startswith("application/ld+json"):
-            self._script_parts = []
+            self._anchor_primary_text = []
+            self._anchor_primary_tag = None
+            self._anchor_has_primary = False
+        elif tag == "iframe":
+            src = attrs_dict.get("src") or attrs_dict.get("data-src")
+            if src:
+                self.embedded_urls.append(src)
+        elif tag == "title":
+            self._in_title = True
+        elif (
+            self._anchor_href is not None
+            and not self._anchor_has_primary
+            and tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6"}
+        ):
+            self._anchor_primary_tag = tag
+            self._anchor_has_primary = True
 
     def handle_data(self, data: str) -> None:
+        if self._blocked_tags:
+            if self._script_parts is not None:
+                self._script_parts.append(data)
+            return
         self.text_parts.append(data)
         if self._anchor_href is not None:
             self._anchor_text.append(data)
-        if self._script_parts is not None:
-            self._script_parts.append(data)
+            if self._anchor_primary_tag is not None:
+                self._anchor_primary_text.append(data)
+        if self._in_title:
+            self.title_parts.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "a" and self._anchor_href is not None:
-            self.anchors.append((self._anchor_href, " ".join(self._anchor_text).strip()))
+        tag = tag.lower()
+        if self._blocked_tags:
+            if tag == "script" and self._script_parts is not None:
+                self.jsonld.append("".join(self._script_parts))
+                self._script_parts = None
+            for index in range(len(self._blocked_tags) - 1, -1, -1):
+                if self._blocked_tags[index] == tag:
+                    del self._blocked_tags[index:]
+                    break
+            return
+        if tag == self._anchor_primary_tag:
+            self._anchor_primary_tag = None
+        if tag == "a" and self._anchor_href is not None:
+            anchor_text = self._anchor_primary_text or self._anchor_text
+            self.anchors.append((self._anchor_href, " ".join(anchor_text).strip()))
             self._anchor_href = None
             self._anchor_text = []
-        elif tag.lower() == "script" and self._script_parts is not None:
-            self.jsonld.append("".join(self._script_parts))
-            self._script_parts = None
+            self._anchor_primary_text = []
+            self._anchor_has_primary = False
+        elif tag == "title":
+            self._in_title = False
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
 
 
 class _CommentTextParser(HTMLParser):
@@ -130,18 +228,110 @@ def _is_filtered_domain(host: str) -> bool:
     )
 
 
-def _safe_url(value: str) -> bool:
-    parsed = urlparse(value)
+def _is_non_career_url(value: Any) -> bool:
+    try:
+        parsed = urlparse(str(value or ""))
+    except ValueError:
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if _host_is_domain(host, "linkedin.com") and parsed.path.lower().startswith("/in/"):
+        return True
+    path_parts = {part for part in parsed.path.lower().split("/") if part}
+    return bool(path_parts & NON_JOB_PATHS)
+
+
+def _safe_url(value: str, *, allow_ats: bool = False) -> bool:
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or parsed.username:
         return False
     host = parsed.hostname.lower().rstrip(".")
-    if host in ("localhost",) or host.endswith((".localhost", ".local", ".internal")):
+    if (
+        host in ("localhost",)
+        or host.endswith((".localhost", ".local", ".internal"))
+        or _is_non_career_url(value)
+    ):
         return False
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        return "." in host and not _is_filtered_domain(host)
+        filtered = _is_filtered_domain(host)
+        if filtered and not (allow_ats and _supported_ats_url(value)):
+            return False
+        return "." in host
     return address.is_global
+
+
+def _normalize_job_title(value: Any) -> str:
+    text = html.unescape(re.sub(r"<[^>]*>", " ", str(value or "")))
+    text = " ".join(text.split())
+    metadata = _JOB_METADATA_RE.search(text)
+    if metadata and _JOB_TITLE_RE.search(text[:metadata.start()]):
+        text = text[:metadata.start()].rstrip(" ,-|(")
+    return text
+
+
+def _valid_job_title(value: Any) -> bool:
+    title = _normalize_job_title(value)
+    if len(title) < 4 or len(title) > 90:
+        return False
+    if _JOB_CODE_RE.search(title) or _MARKETING_TITLE_RE.search(title):
+        return False
+    metadata = _JOB_METADATA_RE.search(title)
+    if metadata and _JOB_TITLE_RE.search(title[:metadata.start()]):
+        return False
+    if len(title.split()) > 12 or title.endswith((".", "!", "?")):
+        return False
+    return bool(_JOB_TITLE_RE.search(title))
+
+
+def _is_job_detail_url(value: Any, *, allow_ats: bool = False) -> bool:
+    try:
+        parsed = urlparse(str(value or ""))
+    except ValueError:
+        return False
+    url = str(value or "")
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or _is_non_career_url(url)
+        or not _safe_url(url, allow_ats=allow_ats)
+    ):
+        return False
+
+    is_ats = _supported_ats_url(url)
+    if is_ats and not allow_ats:
+        return False
+    parts = [part for part in parsed.path.lower().split("/") if part]
+    for index, part in enumerate(parts[:-1]):
+        if part in _JOB_PATH_SEGMENTS and parts[index + 1] not in _JOB_PATH_PLACEHOLDERS:
+            return True
+    query_id = re.search(r"(?:^|&)(?:gh_jid|job_?id)=([^&]+)", parsed.query, re.I)
+    if query_id and _JOB_ID_RE.search(query_id.group(1)):
+        return True
+    if "apply" in parts and len(parts) >= 3 and _JOB_ID_RE.search(parts[-1]):
+        return True
+    if parts and _JOB_ID_RE.search(parts[-1]) and _JOB_TITLE_RE.search(parts[-1]):
+        return True
+    if is_ats and len(parts) >= 2:
+        return parts[-1] not in {"jobs", "careers", "positions", "openings", "roles"}
+    return False
+
+
+def _ats_board_root(value: str) -> str | None:
+    parsed = urlparse(value)
+    parts = [part for part in parsed.path.split("/") if part]
+    if not _supported_ats_url(value) or not parts or _is_non_career_url(value):
+        return None
+    return f"{parsed.scheme or 'https'}://{parsed.netloc}/{parts[0]}"
+
+
+def _page_visible_text(page_text: str) -> str:
+    parser = _PageParser()
+    parser.feed(page_text)
+    return " ".join(" ".join(parser.text_parts).split())
 
 
 def _career_url(value: Any) -> str | None:
@@ -317,18 +507,21 @@ def _cdx_originals(response_text: str) -> list[str]:
 
 async def _fetch_dotai(client: httpx.AsyncClient, limit: int) -> list[tuple[str, str, str | None]]:
     records = []
-    for pattern in ("*.ai/careers*", "*.ai/jobs*"):
-        response = await client.get(
-            "https://web.archive.org/cdx/search/cdx",
-            params={
-                "url": pattern,
+    for path_filter in ("careers", "jobs"):
+        response = await _get_wayback_cdx_response(
+            client,
+            {
+                "url": "*.ai",
+                "matchType": "domain",
                 "output": "json",
                 "fl": "original",
                 "collapse": "urlkey",
                 "limit": limit,
+                "filter": f"original:.*{path_filter}.*",
             },
         )
-        response.raise_for_status()
+        if response is None:
+            return _dedupe_companies(records)
         for candidate in _cdx_originals(response.text):
             if not candidate:
                 continue
@@ -339,6 +532,39 @@ async def _fetch_dotai(client: httpx.AsyncClient, limit: int) -> list[tuple[str,
                 if len(records) >= limit:
                     return _dedupe_companies(records)
     return _dedupe_companies(records)
+
+
+async def _get_wayback_cdx_response(
+    client: httpx.AsyncClient, params: dict[str, str | int]
+) -> httpx.Response | None:
+    retry_statuses = {403, 429, 502, 503, 504}
+    for attempt in range(3):
+        try:
+            response = await client.get(
+                WAYBACK_CDX_URL,
+                params=params,
+                headers=WAYBACK_HEADERS,
+            )
+        except httpx.TimeoutException:
+            if attempt < 2:
+                await asyncio.sleep(2**attempt)
+                continue
+            _logger.warning(
+                "Internet Archive CDX request timed out after retries; "
+                "skipping dotai discovery"
+            )
+            return None
+        if response.status_code not in retry_statuses:
+            response.raise_for_status()
+            return response
+        if attempt < 2:
+            await asyncio.sleep(2**attempt)
+    _logger.warning(
+        "Internet Archive CDX request returned HTTP %s after retries; "
+        "skipping dotai discovery",
+        response.status_code,
+    )
+    return None
 
 
 def _existing_domains() -> set[str]:
@@ -397,11 +623,9 @@ def _strong_company_name_overlap(company_name: str, candidate_name: str) -> bool
 
 
 def _page_title(page_text: str) -> str:
-    match = re.search(r"<title\b[^>]*>(.*?)</title\s*>", page_text, re.I | re.S)
-    if not match:
-        return ""
-    title = re.sub(r"<[^>]+>", " ", match.group(1))
-    return " ".join(html.unescape(title).split())
+    parser = _PageParser()
+    parser.feed(page_text)
+    return " ".join(" ".join(parser.title_parts).split())
 
 
 async def _resolve_company_domain(
@@ -472,10 +696,15 @@ async def _resolve_company_domain(
     return None
 
 
-async def _fetch_page(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response, str] | None:
+async def _fetch_page(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    allow_ats: bool = False,
+) -> tuple[httpx.Response, str] | None:
     current_url = url
     for _ in range(6):
-        if not _safe_url(current_url) or _supported_ats_url(current_url):
+        if not _safe_url(current_url, allow_ats=allow_ats):
             return None
         try:
             response = await client.get(
@@ -494,7 +723,7 @@ async def _fetch_page(client: httpx.AsyncClient, url: str) -> tuple[httpx.Respon
         if response.status_code != 200:
             return None
         final_url = str(response.url or current_url)
-        if not _safe_url(final_url) or _supported_ats_url(final_url):
+        if not _safe_url(final_url, allow_ats=allow_ats):
             return None
         return response, final_url
     return None
@@ -507,7 +736,7 @@ async def _find_career_page_impl(
     homepage_fallback: bool = False,
 ) -> tuple[str, str, bool] | None:
     if known_url:
-        page = await _fetch_page(client, known_url)
+        page = await _fetch_page(client, known_url, allow_ats=_supported_ats_url(known_url))
         if page:
             return page[1], page[0].text, True
 
@@ -523,17 +752,21 @@ async def _find_career_page_impl(
                 continue
             if any(term in href.lower() for term in CAREER_LINK_TERMS):
                 candidate = urljoin(homepage[1], href)
-                if candidate not in candidates:
+                if not _is_non_career_url(candidate) and candidate not in candidates:
                     candidates.append(candidate)
         for candidate in candidates:
-            page = await _fetch_page(client, candidate)
+            page = await _fetch_page(
+                client,
+                candidate,
+                allow_ats=_supported_ats_url(candidate),
+            )
             if page:
                 return page[1], page[0].text, True
 
     probes = [f"https://{domain}{path}" for path in CAREER_PATHS]
     probes.extend((f"https://careers.{domain}", f"https://jobs.{domain}"))
     for candidate in probes:
-        page = await _fetch_page(client, candidate)
+        page = await _fetch_page(client, candidate, allow_ats=_supported_ats_url(candidate))
         if page:
             return page[1], page[0].text, True
     if homepage_fallback and homepage:
@@ -616,20 +849,31 @@ def _direct_job(
     }
 
 
-def _extract_direct_jobs(domain: str, career_url: str, page_text: str) -> list[dict[str, Any]]:
+def _extract_direct_jobs(
+    domain: str,
+    career_url: str,
+    page_text: str,
+    *,
+    allow_ats_urls: bool = False,
+) -> list[dict[str, Any]]:
     parser = _PageParser()
     parser.feed(page_text)
     jobs = []
     seen: set[str] = set()
-    has_job_posting = False
 
-    def add_job(title: Any, description: Any, location: str, url: Any, updated_at: Any) -> None:
-        title_text = str(title or "").strip()
-        description_text = str(description or "")
-        if not title_text or not _matching_job(title_text, description_text):
+    def add_job(
+        title: Any,
+        description: Any,
+        location: str,
+        url: Any,
+        updated_at: Any,
+    ) -> None:
+        title_text = _normalize_job_title(title)
+        description_text = _page_visible_text(str(description or ""))
+        if not _valid_job_title(title_text) or not _matching_job(title_text, description_text):
             return
-        job_url = urljoin(career_url, str(url or career_url))
-        if not _safe_url(job_url) or _supported_ats_url(job_url):
+        job_url = urljoin(career_url, str(url or ""))
+        if not _is_job_detail_url(job_url, allow_ats=allow_ats_urls):
             return
         job = _direct_job(
             domain,
@@ -649,7 +893,6 @@ def _extract_direct_jobs(domain: str, career_url: str, page_text: str) -> list[d
         except json.JSONDecodeError:
             continue
         for posting in _jsonld_objects(payload):
-            has_job_posting = True
             title = posting.get("title") or posting.get("name")
             description = posting.get("description") or ""
             location = _location_text(posting.get("jobLocation"))
@@ -658,24 +901,100 @@ def _extract_direct_jobs(domain: str, career_url: str, page_text: str) -> list[d
             remote = any("telecommute" in str(item).lower() for item in remote_types)
             if remote and not location.lower().endswith("(remote)"):
                 location = f"{location} (Remote)" if location else "Remote"
+            posting_url = posting.get("url")
+            if not posting_url:
+                page_ref = posting.get("mainEntityOfPage")
+                posting_url = page_ref.get("@id") if isinstance(page_ref, dict) else page_ref
+            if not posting_url:
+                posting_url = posting.get("@id")
             add_job(
                 title,
                 description,
                 location,
-                posting.get("url") or career_url,
+                posting_url,
                 posting.get("datePosted"),
             )
 
-    if not has_job_posting:
-        for href, anchor_text in parser.anchors:
-            title = " ".join(anchor_text.split())
-            normalized = title.lower().strip(" .:-")
-            if not title or normalized in {"all jobs", "careers", "jobs", "view all jobs", "view careers"}:
-                continue
-            if not _matching_job(title):
-                continue
-            add_job(title, "", "Unknown", href, "")
+    for href, anchor_text in parser.anchors:
+        title = _normalize_job_title(anchor_text)
+        normalized = title.lower().strip(" .:-")
+        if not title or normalized in {"all jobs", "careers", "jobs", "view all jobs", "view careers"}:
+            continue
+        add_job(title, "", "Unknown", href, "")
     return jobs
+
+
+async def _extract_embedded_ats_jobs(
+    client: httpx.AsyncClient,
+    domain: str,
+    career_url: str,
+    page_text: str,
+) -> list[dict[str, Any]]:
+    parser = _PageParser()
+    parser.feed(page_text)
+    board_urls = []
+    seen_boards: set[str] = set()
+    embedded_urls = [*parser.embedded_urls, *(href for href, _ in parser.anchors)]
+    for raw_url in embedded_urls:
+        board_url = _ats_board_root(urljoin(career_url, raw_url))
+        if board_url and board_url not in seen_boards:
+            seen_boards.add(board_url)
+            board_urls.append(board_url)
+    jobs = []
+    for board_url in board_urls[:8]:
+        page = await _fetch_page(client, board_url, allow_ats=True)
+        if page:
+            jobs.extend(
+                _extract_direct_jobs(
+                    domain,
+                    page[1],
+                    page[0].text,
+                    allow_ats_urls=True,
+                )
+            )
+    unique_jobs = []
+    seen_jobs: set[str] = set()
+    for job in jobs:
+        if job["id"] not in seen_jobs:
+            seen_jobs.add(job["id"])
+            unique_jobs.append(job)
+    return unique_jobs
+
+
+async def _extract_career_page_jobs(
+    client: httpx.AsyncClient,
+    domain: str,
+    career_url: str,
+    page_text: str,
+) -> list[dict[str, Any]]:
+    jobs = _extract_direct_jobs(
+        domain,
+        career_url,
+        page_text,
+        allow_ats_urls=True,
+    )
+    jobs.extend(
+        await _extract_embedded_ats_jobs(
+            client,
+            domain,
+            career_url,
+            page_text,
+        )
+    )
+    unique_jobs = []
+    seen_jobs: set[str] = set()
+    for job in jobs:
+        if job["id"] not in seen_jobs:
+            seen_jobs.add(job["id"])
+            unique_jobs.append(job)
+    return unique_jobs
+
+
+def _valid_direct_job(job: dict[str, Any]) -> bool:
+    return _valid_job_title(job.get("title")) and _is_job_detail_url(
+        job.get("absolute_url"),
+        allow_ats=True,
+    )
 
 
 def _init_database() -> None:
@@ -728,6 +1047,55 @@ def _init_database() -> None:
                 conn.execute(statement)
 
 
+def cleanup_corrupt_direct_jobs(*, dry_run: bool = False) -> int:
+    _init_database()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        rows = conn.execute(
+            "SELECT id, title, absolute_url FROM jobs WHERE LOWER(ats) = 'direct'"
+        ).fetchall()
+        invalid_ids = []
+        title_updates = []
+        for job_id, title, absolute_url in rows:
+            if (
+                not _valid_job_title(title)
+                or not _is_job_detail_url(absolute_url, allow_ats=True)
+            ):
+                invalid_ids.append(job_id)
+                continue
+            normalized_title = _normalize_job_title(title)
+            if normalized_title != title:
+                title_updates.append((normalized_title, job_id))
+        if invalid_ids and not dry_run:
+            conn.executemany(
+                "DELETE FROM jobs WHERE id = ? AND LOWER(ats) = 'direct'",
+                [(job_id,) for job_id in invalid_ids],
+            )
+        if title_updates and not dry_run:
+            conn.executemany(
+                "UPDATE jobs SET title = ? WHERE id = ? AND LOWER(ats) = 'direct'",
+                title_updates,
+            )
+        if (invalid_ids or title_updates) and not dry_run:
+            conn.execute(
+                """
+                UPDATE companies
+                SET job_count = (
+                    SELECT COUNT(*)
+                    FROM jobs
+                    WHERE LOWER(jobs.ats) = 'direct'
+                        AND jobs.company_token = companies.token
+                )
+                WHERE LOWER(ats) = 'direct'
+                """
+            )
+        if not dry_run:
+            conn.commit()
+        return len(invalid_ids)
+    finally:
+        conn.close()
+
+
 def _save_company_and_jobs(
     name: str,
     domain: str,
@@ -735,6 +1103,7 @@ def _save_company_and_jobs(
     jobs: list[dict[str, Any]],
 ) -> None:
     _init_database()
+    jobs = [job for job in jobs if _valid_direct_job(job)]
     now = datetime.now(timezone.utc).isoformat()
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -805,6 +1174,9 @@ async def run_direct_sync(
     errors = []
     try:
         _init_database()
+        removed_jobs = cleanup_corrupt_direct_jobs()
+        if removed_jobs:
+            _logger.info("Removed %d invalid DIRECT jobs from the database", removed_jobs)
         selected_sources = [source.strip().lower() for source in sources.split(",") if source.strip()]
         records: list[tuple[str, str, str | None]] = []
         async with httpx.AsyncClient(
@@ -840,7 +1212,12 @@ async def run_direct_sync(
                 if not found:
                     return None
                 career_url, page_text = found
-                jobs = _extract_direct_jobs(domain, career_url, page_text)
+                jobs = await _extract_career_page_jobs(
+                    client,
+                    domain,
+                    career_url,
+                    page_text,
+                )
                 return name, domain, career_url, jobs
 
             results = await asyncio.gather(
@@ -899,6 +1276,7 @@ def _save_enrichment_result(
 ) -> int:
     now = datetime.now(timezone.utc).isoformat()
     inserted = 0
+    jobs = [job for job in jobs if _valid_direct_job(job)]
     with sqlite3.connect(DB_PATH) as conn:
         if career_url:
             conn.execute(
@@ -980,6 +1358,9 @@ async def _run_db_enrichment(
     errors = []
     try:
         _init_database()
+        removed_jobs = cleanup_corrupt_direct_jobs()
+        if removed_jobs:
+            _logger.info("Removed %d invalid DIRECT jobs from the database", removed_jobs)
         companies = _existing_companies(source_ats, limit, only_missing)
         sync_state["stage"] = "resolving domains and career pages"
         semaphore = asyncio.Semaphore(8)
@@ -1012,7 +1393,12 @@ async def _run_db_enrichment(
                     career_url, page_text, is_career_page = result
                     sync_state["pages_found"] += 1
                     jobs = (
-                        _extract_direct_jobs(domain, career_url, page_text)
+                        await _extract_career_page_jobs(
+                            client,
+                            domain,
+                            career_url,
+                            page_text,
+                        )
                         if scrape_jobs and is_career_page
                         else []
                     )

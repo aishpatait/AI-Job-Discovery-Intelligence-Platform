@@ -4,6 +4,7 @@ import asyncio
 import html
 import io
 import json
+import logging
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -27,6 +28,11 @@ app.include_router(extra_router)
 app.include_router(job_boards_router)
 app.include_router(direct_router)
 DB_PATH = "ats_finder.db"
+WAYBACK_HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "ATS-Project-Fetcher/1.0 (+https://github.com/local/ats-project)",
+}
+_logger = logging.getLogger(__name__)
 
 IGNORED_SLUGS = {
     "embed", "users", "sessions", "assets", "robots.txt", "sitemap.xml",
@@ -259,11 +265,20 @@ async def _get_cdx_response(
     client: httpx.AsyncClient, url: str, params: list[tuple[str, str]]
 ) -> httpx.Response:
     retry_statuses = {429, 502, 503, 504}
+    is_wayback = urlparse(url).hostname == "web.archive.org"
+    if is_wayback:
+        retry_statuses.add(403)
     for attempt in range(3):
-        response = await client.get(url, params=params, timeout=60.0)
+        request_options = {"headers": WAYBACK_HEADERS} if is_wayback else {}
+        response = await client.get(url, params=params, timeout=60.0, **request_options)
         if response.status_code not in retry_statuses or attempt == 2:
+            if is_wayback and response.status_code in {403, 429}:
+                _logger.warning(
+                    "Internet Archive CDX request was blocked with HTTP %s after retries",
+                    response.status_code,
+                )
             return response
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(2**attempt if is_wayback else 3.0)
     return response
 
 
@@ -861,7 +876,18 @@ def get_status():
         c = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
         j = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         by_ats = {r["ats"]: r["cnt"] for r in conn.execute("SELECT ats, COUNT(*) AS cnt FROM companies GROUP BY ats").fetchall()}
-    return {**crawl_state, "db_companies": c, "db_jobs": j, "by_ats": by_ats}
+        last_sync = conn.execute(
+            "SELECT MAX(updated_at) FROM ("
+            "SELECT updated_at FROM companies UNION ALL SELECT updated_at FROM jobs"
+            ")"
+        ).fetchone()[0]
+    return {
+        **crawl_state,
+        "db_companies": c,
+        "db_jobs": j,
+        "by_ats": by_ats,
+        "last_sync": last_sync,
+    }
 
 
 def _ats_clause(ats: str, col: str = "ats") -> tuple[str, list]:
@@ -937,6 +963,22 @@ EXP_PATTERNS: dict[str, re.Pattern] = {
     "2-3": re.compile(r"\b2\s*[-–]\s*3\b|\b2\s*[-–]\s*4\b|\b2\b.*\byear|\b3\b.*\byear", re.I),
     "3+":  re.compile(r"\b[3-9]\s*[-–]\s*\d+\b|\b[3-9]\+?\s*year|\b1[0-9]\b.*\byear|\bsenior\b|\bstaff\b|\bprincipal\b|\blead\b|\bmanager\b", re.I),
 }
+_EXPERIENCE_RANGE_RE = re.compile(
+    r"\b(?P<minimum>\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*"
+    r"(?P<maximum>\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b",
+    re.I,
+)
+_EXPERIENCE_UNDER_RE = re.compile(
+    r"(?:<|under|less than|up to)\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b",
+    re.I,
+)
+_EXPERIENCE_OVER_RE = re.compile(
+    r"(?:>|over|more than|at least|minimum of)\s*"
+    r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b",
+    re.I,
+)
+_EXPERIENCE_PLUS_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b", re.I)
+_EXPERIENCE_SINGLE_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", re.I)
 
 
 def _job_filters_sql(
@@ -1069,18 +1111,98 @@ def _remote_location_bucket(location: str) -> str | None:
     return None
 
 
-def _matches_exp(title: str, exp: str, desc: str = "") -> bool:
+def _experience_band(
+    title: str,
+    desc: str = "",
+    exp_min: int | float | None = None,
+    exp_max: int | float | None = None,
+) -> str | None:
+    text = re.sub(r"<[^>]*>", " ", f"{title} {desc}")
+    text = html.unescape(text)
+
+    match = _EXPERIENCE_RANGE_RE.search(text)
+    if match:
+        minimum, maximum = float(match["minimum"]), float(match["maximum"])
+        if maximum < 5:
+            return "under5"
+        if minimum >= 5:
+            return "over5"
+        return "boundary"
+
+    match = _EXPERIENCE_UNDER_RE.search(text)
+    if match:
+        return "under5" if float(match[1]) <= 5 else "boundary"
+
+    match = _EXPERIENCE_OVER_RE.search(text)
+    if match:
+        return "over5" if float(match[1]) >= 5 else "boundary"
+
+    match = _EXPERIENCE_PLUS_RE.search(text)
+    if match:
+        return "over5" if float(match[1]) >= 5 else "boundary"
+
+    match = _EXPERIENCE_SINGLE_RE.search(text)
+    if match:
+        years = float(match[1])
+        if years < 5:
+            return "under5"
+        if years > 5:
+            return "over5"
+        return "boundary"
+
+    if exp_min is not None or exp_max is not None:
+        try:
+            minimum = float(exp_min) if exp_min is not None else None
+        except (TypeError, ValueError):
+            minimum = None
+        try:
+            maximum = float(exp_max) if exp_max is not None else None
+        except (TypeError, ValueError):
+            maximum = None
+        if minimum is None and maximum is None:
+            return None
+        if maximum is not None and maximum < 5:
+            return "under5"
+        if minimum is not None and minimum >= 5:
+            return "over5"
+        return "boundary"
+    return None
+
+
+def _matches_exp(
+    title: str,
+    exp: str,
+    desc: str = "",
+    exp_min: int | float | None = None,
+    exp_max: int | float | None = None,
+) -> bool:
     if exp == "all":
         return True
+    band = _experience_band(title, desc, exp_min, exp_max)
+    if exp == "unspecified":
+        return band is None
+    if exp in ("under5", "over5"):
+        return band == exp
     pat = EXP_PATTERNS.get(exp)
     return bool(pat and pat.search(f"{title} {desc}"))
 
 
-def _exp_label(title: str, desc: str = "") -> str:
-    for label, pat in EXP_PATTERNS.items():
-        if pat.search(f"{title} {desc}"):
-            return label
-    return ""
+def _exp_label(
+    title: str,
+    desc: str = "",
+    exp_min: int | float | None = None,
+    exp_max: int | float | None = None,
+    stored_label: str = "",
+) -> str:
+    band = _experience_band(title, desc, exp_min, exp_max)
+    if band == "under5":
+        return "< 5 years"
+    if band == "over5":
+        return "> 5 years"
+    if band == "boundary":
+        label = str(stored_label or "").strip()
+        return label if label and label.lower() != "unspecified" else "Around 5 years"
+    return "Unspecified"
 
 
 @app.get("/api/jobs")
@@ -1098,7 +1220,7 @@ def search_jobs(
     job_filter_sql, job_filter_params = _job_filters_sql(
         role, location, remote_type, exclude_loc
     )
-    sql = f"SELECT ats, company_name, title, location, absolute_url, updated_at, description FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
+    sql = f"SELECT ats, company_name, title, location, absolute_url, updated_at, description, exp_min, exp_max, exp_label FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
     with get_db() as conn:
         rows = conn.execute(
             sql,
@@ -1108,9 +1230,14 @@ def search_jobs(
     for r in rows:
         d = dict(r)
         description = d.pop("description", "")
-        if not _matches_exp(d["title"], exp, description):
+        exp_min = d.pop("exp_min", None)
+        exp_max = d.pop("exp_max", None)
+        stored_exp_label = d.pop("exp_label", "")
+        if not _matches_exp(d["title"], exp, description, exp_min, exp_max):
             continue
-        d["exp_label"] = _exp_label(d["title"], description) or "Unspecified"
+        d["exp_label"] = _exp_label(
+            d["title"], description, exp_min, exp_max, stored_exp_label
+        )
         results.append(d)
     return results
 
