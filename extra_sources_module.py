@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 import re
 import sqlite3
@@ -35,6 +36,43 @@ DB_PATH = BASE_DIR / "ats_finder.db"
 REMOTEOK_API_URL = "https://remoteok.com/api"
 ARBEITNOW_API_URL = "https://www.arbeitnow.com/api/job-board-api"
 JOBSPY_SITES = {"naukri", "linkedin", "indeed", "glassdoor"}
+ATS_SCRAPERS_TARGETS = (
+    "workday",
+    "ashby",
+    "greenhouse",
+    "lever",
+    "smartrecruiters",
+    "successfactors",
+    "taleo",
+)
+ATS_SCRAPERS_FOCUSED_QUERIES = (
+    "AI",
+    "machine learning",
+    "LLM",
+    "GenAI",
+    "forward deployed",
+    "NLP",
+)
+_ATS_SCRAPERS_BROAD_QUERY_WORDS = {
+    "ai", "artificial", "intelligence", "machine", "learning", "ml",
+    "genai", "generative", "llm", "llms", "nlp", "fde", "forward",
+    "deployed", "engineer", "engineering", "developer", "developers",
+    "job", "jobs", "role", "roles",
+}
+_ATS_SCRAPERS_RELEVANT_RE = re.compile(
+    r"\b(?:ai|artificial intelligence|machine learning|ml|mle|deep learning|"
+    r"gen\s*ai|genai|generative ai|llm|llms|large language model|nlp|"
+    r"natural language|computer vision|agentic|ai agent|rag|prompt engineer|"
+    r"forward[- ]deployed|fde)\b",
+    re.IGNORECASE,
+)
+_ATS_SCRAPERS_GENERIC_SDE_RE = re.compile(
+    r"\b(?:software development engineer|software engineer|sde|"
+    r"full[- ]stack engineer|backend engineer|front[- ]end engineer|"
+    r"frontend engineer|web developer|web engineer)\b",
+    re.IGNORECASE,
+)
+_logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/extra", tags=["extra_sources"])
 sync_state: dict[str, Any] = {
     "running": False,
@@ -214,9 +252,12 @@ def _normalize_jobspy(raw: dict[str, Any], selected_sites: list[str]) -> dict[st
     )
 
 
-def _normalize_ats_scrapers(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_ats_scrapers(
+    raw: dict[str, Any],
+    ats_fallback: str = "ats_scrapers",
+) -> dict[str, Any]:
     raw_ats = _text(_first(raw, ("ats", "ats_name", "ats_source", "site", "source", "platform", "board"))).lower()
-    ats = re.sub(r"[^a-z0-9_-]+", "_", raw_ats) if raw_ats else "ats_scrapers"
+    ats = re.sub(r"[^a-z0-9_-]+", "_", raw_ats) if raw_ats else ats_fallback
     company_name = _text(_first(raw, ("company", "company_name", "employer", "organization")))
     title = _text(_first(raw, ("title", "job_title", "position", "name")))
     url = _text(_first(raw, ("url", "job_url", "absolute_url", "link", "apply_url")))
@@ -284,13 +325,90 @@ async def _fetch_ats_scrapers(
     if _ats_scrapers_search is None:
         detail = f": {_ats_scrapers_import_error}" if _ats_scrapers_import_error else ""
         raise RuntimeError(f"ats-scrapers is unavailable; install the ats-scrapers package{detail}")
-    result = await asyncio.to_thread(
-        _ats_scrapers_search,
-        query=q,
-        remote=remote_only if remote_only else None,
-        limit=limit,
-    )
-    return [_normalize_ats_scrapers(raw) for raw in _records(result)[:limit]]
+
+    query = q.strip()
+    query_words = set(re.findall(r"[a-z0-9]+", query.casefold()))
+    if not query_words or query_words.issubset(_ATS_SCRAPERS_BROAD_QUERY_WORDS):
+        queries = [query] if query else []
+        queries.extend(ATS_SCRAPERS_FOCUSED_QUERIES)
+    else:
+        queries = [query]
+    search_queries = []
+    seen_queries = set()
+    for value in queries:
+        normalized_query = value.casefold()
+        if value and normalized_query not in seen_queries:
+            search_queries.append(value)
+            seen_queries.add(normalized_query)
+
+    normalized_jobs = []
+    seen: set[tuple[str, str, str]] = set()
+    for ats_index, ats_name in enumerate(ATS_SCRAPERS_TARGETS, start=1):
+        for search_query in search_queries:
+            sync_state["stage"] = (
+                f"Fetching ats_scrapers: {ats_name} "
+                f"({ats_index}/{len(ATS_SCRAPERS_TARGETS)}) — {search_query}"
+            )
+            try:
+                result = await asyncio.to_thread(
+                    _ats_scrapers_search,
+                    query=search_query,
+                    ats=ats_name,
+                    remote=remote_only if remote_only else None,
+                    limit=limit,
+                )
+                records = _records(result)
+            except Exception as exc:
+                _logger.warning(
+                    "ats_scrapers search failed for %s / %r: %s",
+                    ats_name,
+                    search_query,
+                    exc,
+                )
+                if re.search(
+                    r"\b(?:unsupported|not supported|unknown ats|invalid ats)\b",
+                    str(exc),
+                    re.IGNORECASE,
+                ):
+                    break
+                continue
+
+            for raw in records:
+                try:
+                    job = _normalize_ats_scrapers(raw, ats_name)
+                except Exception as exc:
+                    _logger.warning(
+                        "Could not normalize ats_scrapers result for %s / %r: %s",
+                        ats_name,
+                        search_query,
+                        exc,
+                    )
+                    continue
+                key = (
+                    re.sub(r"\s+", " ", job["company_name"]).casefold(),
+                    re.sub(r"\s+", " ", job["title"]).casefold(),
+                    job["absolute_url"].strip().casefold(),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                normalized_jobs.append(job)
+
+    relevant_jobs = []
+    for job in normalized_jobs:
+        title = job["title"]
+        details = f"{title} {job['description']}"
+        if (
+            _ATS_SCRAPERS_GENERIC_SDE_RE.search(title)
+            and not _ATS_SCRAPERS_RELEVANT_RE.search(title)
+        ):
+            continue
+        if not _ATS_SCRAPERS_RELEVANT_RE.search(details):
+            continue
+        relevant_jobs.append(job)
+        if len(relevant_jobs) >= limit:
+            break
+    return relevant_jobs
 
 
 def _matches_query(values: tuple[Any, ...], query: str) -> bool:
@@ -405,6 +523,10 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'"
             )
+        if "first_seen_at" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''"
+            )
         for job in jobs:
             key = (job["ats"], job["company_token"])
             company = companies.setdefault(key, {
@@ -417,9 +539,10 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
                 """
                 INSERT INTO jobs (
                     id, ats, company_token, company_name, title, location,
-                    absolute_url, updated_at, description, exp_min, exp_max, exp_label
+                    absolute_url, updated_at, description, exp_min, exp_max, exp_label,
+                    first_seen_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     ats = excluded.ats,
                     company_token = excluded.company_token,
@@ -431,7 +554,8 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
                     description = excluded.description,
                     exp_min = excluded.exp_min,
                     exp_max = excluded.exp_max,
-                    exp_label = excluded.exp_label
+                    exp_label = excluded.exp_label,
+                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
                 WHERE jobs.ats = excluded.ats
                 """,
                 (

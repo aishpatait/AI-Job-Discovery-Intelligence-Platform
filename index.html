@@ -135,6 +135,7 @@
     .badge { display: inline-flex; align-items: center; padding: 4px 9px; border-radius: 999px; background: #edf1f7; color: #4a5870; font-size: 10px; font-weight: 700; white-space: nowrap; }
     .badge-status { background: #edf2ff; color: #3156b5; font-size: 11px; }
     .badge-exp { background: #f1ebff; color: #6b43a0; }
+    .badge-age { margin-left: 6px; padding: 3px 7px; background: #f1f5f9; color: #64748b; font-size: 9px; font-weight: 600; vertical-align: middle; }
     .badge-running { background: #fff4dc; color: #9a6100; }
     .spinner { display: inline-block; width: 17px; height: 17px; flex: 0 0 auto; border: 3px solid #dbe3f1; border-top-color: var(--accent); border-radius: 50%; animation: spin .75s linear infinite; }
     .spinner[hidden] { display: none; }
@@ -574,6 +575,15 @@
             <option value="all">All Statuses</option>
             <option value="not_applied">Not Applied Yet</option>
             <option value="applied">Applied</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="jobFreshnessFilter">Freshness</label>
+          <select id="jobFreshnessFilter" onchange="debounceLoadJobs()">
+            <option value="all">All time</option>
+            <option value="24h">Last 24h</option>
+            <option value="3d">Last 3 days</option>
+            <option value="7d">Last 7 days</option>
           </select>
         </div>
         <div class="field">
@@ -1119,6 +1129,7 @@
         remote_type: getMultiValues("jobRemoteFilter"),
         exclude_loc: document.getElementById("jobExcludeLoc").value || "",
         applied_status: getMultiValues("jobAppliedFilter"),
+        freshness: document.getElementById("jobFreshnessFilter").value,
         include_jobs: "true"
       });
       window.location.href = `/api/export/companies.xlsx?${params}`;
@@ -1237,6 +1248,8 @@
       qEl.classList.toggle("active-filter", qEl.value.trim() !== "");
       const excludeEl = document.getElementById("jobExcludeLoc");
       excludeEl.classList.toggle("active-filter", excludeEl.value.trim() !== "");
+      const freshnessEl = document.getElementById("jobFreshnessFilter");
+      freshnessEl.classList.toggle("active-filter", freshnessEl.value !== "all");
 
       // Build filter summary chips
       const chips = [];
@@ -1244,6 +1257,7 @@
       if (getMultiValues("jobRoleFilter") !== "all" && getMultiValues("jobRoleFilter") !== "target_all") chips.push({ label: `Role: ${getMultiLabel("jobRoleFilter")}`, reset: () => { setMultiSelection("jobRoleFilter", [], true); } });
       if (getMultiValues("jobExpFilter") !== "all") chips.push({ label: `Exp: ${getMultiLabel("jobExpFilter")}`, reset: () => { setMultiSelection("jobExpFilter", [], true); } });
       if (getMultiValues("jobAppliedFilter") !== "all") chips.push({ label: `Status: ${getMultiLabel("jobAppliedFilter")}`, reset: () => { setMultiSelection("jobAppliedFilter", [], true); } });
+      if (freshnessEl.value !== "all") chips.push({ label: `Freshness: ${freshnessEl.options[freshnessEl.selectedIndex].text}`, reset: () => { freshnessEl.value = "all"; loadJobs(); } });
       if (getMultiValues("jobRemoteFilter") !== "all") chips.push({ label: `Remote: ${getMultiLabel("jobRemoteFilter")}`, reset: () => { setMultiSelection("jobRemoteFilter", [], true); } });
       if (locEl.value.trim()) chips.push({ label: `Loc: ${locEl.value}`, reset: () => { locEl.value = ""; loadJobs(); } });
       if (excludeEl.value.trim()) chips.push({ label: "Excluded regions", reset: () => { excludeEl.value = ""; localStorage.removeItem("jobExcludeLoc"); loadJobs(); } });
@@ -1268,6 +1282,7 @@
       document.getElementById("jobExcludeLoc").value = "";
       localStorage.removeItem("jobExcludeLoc");
       document.getElementById("jobQuery").value = "";
+      document.getElementById("jobFreshnessFilter").value = "all";
       loadJobs();
     }
 
@@ -1311,7 +1326,8 @@
         q: document.getElementById("jobQuery").value,
         remote_type: getMultiValues("jobRemoteFilter"),
         exclude_loc: document.getElementById("jobExcludeLoc").value,
-        applied_status: getMultiValues("jobAppliedFilter")
+        applied_status: getMultiValues("jobAppliedFilter"),
+        freshness: document.getElementById("jobFreshnessFilter").value
       });
       try {
         const response = await fetch(`/api/jobs?${params}`, { signal: controller.signal });
@@ -1322,11 +1338,12 @@
         const body = document.getElementById("jobsBody");
         body.innerHTML = rows.length ? rows.map(j => {
           const applied = j.applied_status === "applied";
+          const age = relativeJobAge(j.first_seen_at);
           return `
             <tr data-job-id="${escapeHtml(j.id)}">
               <td>${badge(j.ats)}</td>
               <td>${escapeHtml(j.company_name)}</td>
-              <td><strong>${escapeHtml(j.title)}</strong></td>
+              <td><strong>${escapeHtml(j.title)}</strong>${age ? `<span class="badge badge-age">${escapeHtml(age)}</span>` : ""}</td>
               <td><span class="badge badge-exp">${escapeHtml(j.exp_label || "Unspecified")}</span></td>
               <td>${escapeHtml(j.location)}</td>
               <td><a href="${escapeHtml(j.absolute_url)}" target="_blank" rel="noopener noreferrer">Apply</a></td>
@@ -1344,6 +1361,21 @@
           setTableLoading("jobsLoading", false);
         }
       }
+    }
+
+    function relativeJobAge(value) {
+      if (typeof value !== "string" || !value.trim()) return "";
+      const normalized = value.trim().replace(" ", "T");
+      const hasTimezone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
+      const timestamp = new Date(hasTimezone ? normalized : `${normalized}Z`).getTime();
+      if (!Number.isFinite(timestamp)) return "";
+      const minutes = Math.max(0, Math.floor((Date.now() - timestamp) / 60000));
+      if (minutes < 1) return "just now";
+      if (minutes < 60) return `${minutes}m ago`;
+      const hours = Math.floor(minutes / 60);
+      if (hours < 24) return `${hours}h ago`;
+      const days = Math.floor(hours / 24);
+      return `${days}d ago`;
     }
 
     async function updateAppliedStatus(select) {

@@ -187,7 +187,8 @@ def init_db() -> None:
                 description TEXT NOT NULL DEFAULT '',
                 exp_min INTEGER,
                 exp_max INTEGER,
-                exp_label TEXT NOT NULL DEFAULT 'Unspecified'
+                exp_label TEXT NOT NULL DEFAULT 'Unspecified',
+                first_seen_at TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_companies_ats ON companies(ats);
             CREATE INDEX IF NOT EXISTS idx_jobs_ats_company ON jobs(ats, company_token);
@@ -221,6 +222,7 @@ def init_db() -> None:
             "exp_min": "ALTER TABLE jobs ADD COLUMN exp_min INTEGER",
             "exp_max": "ALTER TABLE jobs ADD COLUMN exp_max INTEGER",
             "exp_label": "ALTER TABLE jobs ADD COLUMN exp_label TEXT NOT NULL DEFAULT 'Unspecified'",
+            "first_seen_at": "ALTER TABLE jobs ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''",
         }
         for column, statement in migrations.items():
             if column not in job_columns:
@@ -234,6 +236,9 @@ def init_db() -> None:
                 row["name"] for row in conn.execute("PRAGMA table_info(jobs)")
             }:
                 raise
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_first_seen_at ON jobs(first_seen_at)"
+        )
 
 
 init_db()
@@ -420,10 +425,10 @@ def _save_company_and_jobs(ats: str, token: str, name: str, board_url: str, jobs
             """,
             (ats, token, name, board_url, len(jobs), now),
         )
-        existing_statuses = {
-            row["id"]: row["applied_status"] or "not_applied"
+        existing_jobs = {
+            row["id"]: (row["applied_status"], row["first_seen_at"])
             for row in conn.execute(
-                "SELECT id, applied_status FROM jobs WHERE ats = ? AND company_token = ?",
+                "SELECT id, applied_status, first_seen_at FROM jobs WHERE ats = ? AND company_token = ?",
                 (ats, token),
             )
         }
@@ -432,8 +437,8 @@ def _save_company_and_jobs(ats: str, token: str, name: str, board_url: str, jobs
             conn.executemany(
                 """
                 INSERT INTO jobs
-                (id, ats, company_token, company_name, title, location, absolute_url, updated_at, description, applied_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, ats, company_token, company_name, title, location, absolute_url, updated_at, description, applied_status, first_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now')))
                 ON CONFLICT(id) DO UPDATE SET
                     ats = excluded.ats,
                     company_token = excluded.company_token,
@@ -442,13 +447,15 @@ def _save_company_and_jobs(ats: str, token: str, name: str, board_url: str, jobs
                     location = excluded.location,
                     absolute_url = excluded.absolute_url,
                     updated_at = excluded.updated_at,
-                    description = excluded.description
+                    description = excluded.description,
+                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
                 """,
                 [
                     (
                         f"{ats}_{token}_{j['id']}", ats, token, name, j["title"],
                         j["location"], j["url"], j["updated_at"], j.get("desc", ""),
-                        existing_statuses.get(f"{ats}_{token}_{j['id']}", "not_applied"),
+                        (existing_jobs.get(f"{ats}_{token}_{j['id']}") or ("not_applied", ""))[0] or "not_applied",
+                        (existing_jobs.get(f"{ats}_{token}_{j['id']}") or ("", ""))[1] or "",
                     )
                     for j in jobs
                 ],
@@ -1082,6 +1089,7 @@ def _job_filters_sql(
     p: str = "",
     applied_status: str = "all",
     exp: str = "all",
+    freshness: str = "all",
 ) -> tuple[str, list[str]]:
     normalized_title = (
         f"LOWER(' ' || REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
@@ -1228,6 +1236,15 @@ def _job_filters_sql(
         )
         params.extend(selected_statuses)
     elif _parse_multi(applied_status):
+        clauses.append("0")
+
+    freshness_offsets = {"24h": "-1 day", "3d": "-3 days", "7d": "-7 days"}
+    selected_freshness = freshness.strip().lower()
+    if selected_freshness in freshness_offsets:
+        clauses.append(
+            f"{p}first_seen_at >= datetime('now', '{freshness_offsets[selected_freshness]}')"
+        )
+    elif selected_freshness != "all":
         clauses.append("0")
 
     return (" AND " + " AND ".join(clauses), params) if clauses else ("", [])
@@ -1404,6 +1421,7 @@ def search_jobs(
     remote_type: str = "all",
     exclude_loc: str = "",
     applied_status: str = "all",
+    freshness: str = Query("all", pattern="^(all|24h|3d|7d)$"),
 ):
     clause, extra = _ats_clause(ats)
     job_filter_sql, job_filter_params = _job_filters_sql(
@@ -1413,8 +1431,9 @@ def search_jobs(
         exclude_loc,
         applied_status=applied_status,
         exp=exp,
+        freshness=freshness,
     )
-    sql = f"SELECT id, ats, company_name, title, location, absolute_url, updated_at, description, exp_min, exp_max, exp_label, COALESCE(applied_status, 'not_applied') AS applied_status FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
+    sql = f"SELECT id, ats, company_name, title, location, absolute_url, updated_at, description, exp_min, exp_max, exp_label, first_seen_at, COALESCE(applied_status, 'not_applied') AS applied_status FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
     with get_db() as conn:
         rows = conn.execute(
             sql,
@@ -1501,6 +1520,7 @@ def export_xlsx(
     remote_type: str = "all",
     exclude_loc: str = "",
     applied_status: str = "all",
+    freshness: str = Query("all", pattern="^(all|24h|3d|7d)$"),
 ):
     c_clause, c_extra = _ats_clause(ats, "ats")
     j_clause, j_extra = _ats_clause(ats, "j.ats")
@@ -1512,6 +1532,7 @@ def export_xlsx(
         p="j.",
         applied_status=applied_status,
         exp=exp,
+        freshness=freshness,
     )
     with get_db() as conn:
         companies = conn.execute(

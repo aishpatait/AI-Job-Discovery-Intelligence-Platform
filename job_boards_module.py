@@ -227,7 +227,8 @@ def _init_database() -> None:
                 description TEXT NOT NULL DEFAULT '',
                 exp_min INTEGER,
                 exp_max INTEGER,
-                exp_label TEXT NOT NULL DEFAULT 'Unspecified'
+                exp_label TEXT NOT NULL DEFAULT 'Unspecified',
+                first_seen_at TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -238,6 +239,7 @@ def _init_database() -> None:
             "exp_max": "ALTER TABLE jobs ADD COLUMN exp_max INTEGER",
             "exp_label": "ALTER TABLE jobs ADD COLUMN exp_label TEXT NOT NULL DEFAULT 'Unspecified'",
             "applied_status": "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'",
+            "first_seen_at": "ALTER TABLE jobs ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''",
         }
         for column, statement in migrations.items():
             if column not in columns:
@@ -259,9 +261,10 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
                 """
                 INSERT INTO jobs (
                     id, ats, company_token, company_name, title, location,
-                    absolute_url, updated_at, description, exp_min, exp_max, exp_label
+                    absolute_url, updated_at, description, exp_min, exp_max, exp_label,
+                    first_seen_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     ats = excluded.ats,
                     company_token = excluded.company_token,
@@ -273,7 +276,8 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
                     description = excluded.description,
                     exp_min = excluded.exp_min,
                     exp_max = excluded.exp_max,
-                    exp_label = excluded.exp_label
+                    exp_label = excluded.exp_label,
+                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
                 WHERE jobs.ats = excluded.ats
                 """,
                 (

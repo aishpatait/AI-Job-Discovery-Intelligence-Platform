@@ -271,7 +271,8 @@ def _init_database() -> None:
                 title TEXT NOT NULL,
                 location TEXT NOT NULL,
                 absolute_url TEXT NOT NULL,
-                updated_at TEXT
+                updated_at TEXT,
+                first_seen_at TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -279,6 +280,10 @@ def _init_database() -> None:
         if "applied_status" not in columns:
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'"
+            )
+        if "first_seen_at" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''"
             )
 
 
@@ -295,8 +300,8 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
             }
             conn.execute(
                 """
-                INSERT INTO jobs (id, ats, company_token, company_name, title, location, absolute_url, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO jobs (id, ats, company_token, company_name, title, location, absolute_url, updated_at, first_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     ats = excluded.ats,
                     company_token = excluded.company_token,
@@ -304,7 +309,8 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
                     title = excluded.title,
                     location = excluded.location,
                     absolute_url = excluded.absolute_url,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
                 WHERE jobs.ats = 'freehire'
                 """,
                 (

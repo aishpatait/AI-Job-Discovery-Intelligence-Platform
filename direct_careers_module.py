@@ -1697,7 +1697,8 @@ def _init_database() -> None:
                 description TEXT NOT NULL DEFAULT '',
                 exp_min INTEGER,
                 exp_max INTEGER,
-                exp_label TEXT NOT NULL DEFAULT 'Unspecified'
+                exp_label TEXT NOT NULL DEFAULT 'Unspecified',
+                first_seen_at TEXT NOT NULL DEFAULT ''
             );
             """
         )
@@ -1728,6 +1729,7 @@ def _init_database() -> None:
             "exp_max": "ALTER TABLE jobs ADD COLUMN exp_max INTEGER",
             "exp_label": "ALTER TABLE jobs ADD COLUMN exp_label TEXT NOT NULL DEFAULT 'Unspecified'",
             "applied_status": "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'",
+            "first_seen_at": "ALTER TABLE jobs ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT ''",
         }
         for column, statement in migrations.items():
             if column not in columns:
@@ -1806,10 +1808,10 @@ def _save_company_and_jobs(
             """,
             (domain, name, career_url, len(jobs), now, career_url),
         )
-        existing_statuses = {
-            row[0]: row[1] or "not_applied"
+        existing_jobs = {
+            row[0]: row
             for row in conn.execute(
-                "SELECT id, applied_status FROM jobs WHERE ats = 'direct' AND company_token = ?",
+                "SELECT id, applied_status, first_seen_at FROM jobs WHERE ats = 'direct' AND company_token = ?",
                 (domain,),
             )
         }
@@ -1823,9 +1825,9 @@ def _save_company_and_jobs(
                 INSERT INTO jobs (
                     id, ats, company_token, company_name, title, location,
                     absolute_url, updated_at, description, exp_min, exp_max, exp_label,
-                    applied_status
+                    applied_status, first_seen_at
                 )
-                VALUES (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), datetime('now')))
                 ON CONFLICT(id) DO UPDATE SET
                     company_token = excluded.company_token,
                     company_name = excluded.company_name,
@@ -1836,7 +1838,8 @@ def _save_company_and_jobs(
                     description = excluded.description,
                     exp_min = excluded.exp_min,
                     exp_max = excluded.exp_max,
-                    exp_label = excluded.exp_label
+                    exp_label = excluded.exp_label,
+                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
                 WHERE jobs.ats = 'direct'
                 """,
                 [
@@ -1844,7 +1847,9 @@ def _save_company_and_jobs(
                         job["id"], domain, name, job["title"], job["location"],
                         job["absolute_url"], job["updated_at"] or None,
                         job["description"], job["exp_min"], job["exp_max"],
-                        job["exp_label"], existing_statuses.get(job["id"], "not_applied"),
+                        job["exp_label"],
+                        (existing_jobs.get(job["id"]) or (None, "not_applied", ""))[1] or "not_applied",
+                        (existing_jobs.get(job["id"]) or (None, None, ""))[2] or "",
                     )
                     for job in jobs
                 ],
@@ -2009,9 +2014,10 @@ def _save_enrichment_result(
                 """
                 INSERT INTO jobs (
                     id, ats, company_token, company_name, title, location,
-                    absolute_url, updated_at, description, exp_min, exp_max, exp_label
+                    absolute_url, updated_at, description, exp_min, exp_max, exp_label,
+                    first_seen_at
                 )
-                VALUES (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     company_token = excluded.company_token,
                     company_name = excluded.company_name,
@@ -2022,7 +2028,8 @@ def _save_enrichment_result(
                     description = excluded.description,
                     exp_min = excluded.exp_min,
                     exp_max = excluded.exp_max,
-                    exp_label = excluded.exp_label
+                    exp_label = excluded.exp_label,
+                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
                 WHERE jobs.ats = 'direct'
                 """,
                 (
