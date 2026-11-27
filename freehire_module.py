@@ -17,7 +17,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-DB_PATH = "ats_finder.db"
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "ats_finder.db"
 DEFAULT_API_URL = "https://freehire.me"
 ATS_NAME = "freehire"
 PAGE_SIZE = 100
@@ -274,6 +275,11 @@ def _init_database() -> None:
             );
             """
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        if "applied_status" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'"
+            )
 
 
 def _save_jobs(jobs: list[dict[str, Any]]) -> int:

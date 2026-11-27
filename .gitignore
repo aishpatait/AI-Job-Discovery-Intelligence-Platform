@@ -1,0 +1,29 @@
+# Virtual environments
+venv/
+venv2/
+.venv/
+env/
+job/
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE / editor
+.vscode/
+.idea/
+
+# Generated exports
+*.xlsx
+
+# Environment variables
+.env
+
+# macOS metadata
+.DS_Store
+
+# SQLite databases (each machine starts cleanly)
+*.db
+*.db-wal
+*.db-shm

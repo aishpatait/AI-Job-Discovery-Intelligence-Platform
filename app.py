@@ -5,11 +5,13 @@ import html
 import io
 import json
 import logging
+import os
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urljoin, urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
@@ -27,7 +29,8 @@ app.include_router(freehire_router)
 app.include_router(extra_router)
 app.include_router(job_boards_router)
 app.include_router(direct_router)
-DB_PATH = "ats_finder.db"
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "ats_finder.db"
 WAYBACK_HEADERS = {
     "Accept": "application/json",
     "User-Agent": "ATS-Project-Fetcher/1.0 (+https://github.com/local/ats-project)",
@@ -117,9 +120,43 @@ crawl_state = {
 }
 
 
+def _sqlite_experience_bucket(
+    title: str | None,
+    description: str | None,
+    exp_min: int | float | None,
+    exp_max: int | float | None,
+    stored_label: str | None,
+) -> str:
+    return _experience_bucket(
+        str(title or ""),
+        str(description or ""),
+        exp_min,
+        exp_max,
+        str(stored_label or ""),
+    )
+
+
+def _sqlite_experience_band(
+    title: str | None,
+    description: str | None,
+    exp_min: int | float | None,
+    exp_max: int | float | None,
+) -> str | None:
+    return _experience_band(
+        str(title or ""),
+        str(description or ""),
+        exp_min,
+        exp_max,
+    )
+
+
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.create_function(
+        "EXPERIENCE_BUCKET", 5, _sqlite_experience_bucket
+    )
+    conn.create_function("EXPERIENCE_BAND", 4, _sqlite_experience_band)
     conn.execute("PRAGMA journal_mode=WAL;")
     return conn
 
@@ -135,6 +172,7 @@ def init_db() -> None:
                 board_url TEXT NOT NULL,
                 job_count INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
+                career_checked_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (ats, token)
             );
             CREATE TABLE IF NOT EXISTS jobs (
@@ -166,6 +204,17 @@ def init_db() -> None:
                     row["name"] for row in conn.execute("PRAGMA table_info(companies)")
                 }:
                     raise
+        company_columns = {row["name"] for row in conn.execute("PRAGMA table_info(companies)")}
+        if "career_checked_at" not in company_columns:
+            try:
+                conn.execute(
+                    "ALTER TABLE companies ADD COLUMN career_checked_at TEXT NOT NULL DEFAULT ''"
+                )
+            except sqlite3.OperationalError:
+                if "career_checked_at" not in {
+                    row["name"] for row in conn.execute("PRAGMA table_info(companies)")
+                }:
+                    raise
         job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
         migrations = {
             "description": "ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT ''",
@@ -176,6 +225,15 @@ def init_db() -> None:
         for column, statement in migrations.items():
             if column not in job_columns:
                 conn.execute(statement)
+        try:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'"
+            )
+        except sqlite3.OperationalError:
+            if "applied_status" not in {
+                row["name"] for row in conn.execute("PRAGMA table_info(jobs)")
+            }:
+                raise
 
 
 init_db()
@@ -362,18 +420,35 @@ def _save_company_and_jobs(ats: str, token: str, name: str, board_url: str, jobs
             """,
             (ats, token, name, board_url, len(jobs), now),
         )
+        existing_statuses = {
+            row["id"]: row["applied_status"] or "not_applied"
+            for row in conn.execute(
+                "SELECT id, applied_status FROM jobs WHERE ats = ? AND company_token = ?",
+                (ats, token),
+            )
+        }
         conn.execute("DELETE FROM jobs WHERE ats = ? AND company_token = ?", (ats, token))
         if jobs:
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO jobs
-                (id, ats, company_token, company_name, title, location, absolute_url, updated_at, description)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO jobs
+                (id, ats, company_token, company_name, title, location, absolute_url, updated_at, description, applied_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    ats = excluded.ats,
+                    company_token = excluded.company_token,
+                    company_name = excluded.company_name,
+                    title = excluded.title,
+                    location = excluded.location,
+                    absolute_url = excluded.absolute_url,
+                    updated_at = excluded.updated_at,
+                    description = excluded.description
                 """,
                 [
                     (
                         f"{ats}_{token}_{j['id']}", ats, token, name, j["title"],
                         j["location"], j["url"], j["updated_at"], j.get("desc", ""),
+                        existing_statuses.get(f"{ats}_{token}_{j['id']}", "not_applied"),
                     )
                     for j in jobs
                 ],
@@ -848,7 +923,7 @@ async def run_pipeline(ats_filter: str, source: str, limit: int, prefixes: str =
 
 @app.get("/")
 def serve_ui():
-    return FileResponse("index.html")
+    return FileResponse(BASE_DIR / "index.html")
 
 
 @app.post("/api/discover")
@@ -890,12 +965,30 @@ def get_status():
     }
 
 
-def _ats_clause(ats: str, col: str = "ats") -> tuple[str, list]:
-    if ats == "all":
+def _parse_multi(val: str) -> list[str]:
+    values = []
+    seen = set()
+    for item in str(val or "").split(","):
+        value = item.strip()
+        if value and value.lower() != "all" and value.lower() not in seen:
+            values.append(value)
+            seen.add(value.lower())
+    return values
+
+
+def _ats_clause(ats: str, col: str = "ats") -> tuple[str, list[str]]:
+    selected = _parse_multi(ats)
+    if not selected:
         return "", []
-    if ats == "india":
-        return f" AND {col} IN (?,?,?,?)", list(INDIAN_ATS)
-    return f" AND {col} = ?", [ats]
+    values = []
+    for value in selected:
+        if value.lower() == "india":
+            values.extend(INDIAN_ATS)
+        else:
+            values.append(value.lower())
+    values = list(dict.fromkeys(values))
+    placeholders = ", ".join("?" for _ in values)
+    return f" AND LOWER({col}) IN ({placeholders})", values
 
 
 @app.get("/api/companies")
@@ -987,6 +1080,8 @@ def _job_filters_sql(
     remote_type: str = "all",
     exclude_loc: str = "",
     p: str = "",
+    applied_status: str = "all",
+    exp: str = "all",
 ) -> tuple[str, list[str]]:
     normalized_title = (
         f"LOWER(' ' || REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
@@ -999,27 +1094,38 @@ def _job_filters_sql(
     clauses: list[str] = []
     params: list[str] = []
 
-    if role != "all":
-        keywords = ROLE_PRESETS.get(role)
-        if role == "target_all":
-            keywords = ROLE_PRESETS["genai_agentic"] + ROLE_PRESETS["ml_nlp"] + ROLE_PRESETS["fde"]
-        if not keywords:
-            clauses.append("0")
-        else:
+    role_filters = []
+    should_exclude_non_engineering = False
+    selected_roles = [value.lower() for value in _parse_multi(role)]
+    if "all_roles" not in selected_roles:
+        for selected_role in selected_roles:
+            keywords = ROLE_PRESETS.get(selected_role)
+            if selected_role == "target_all":
+                keywords = (
+                    ROLE_PRESETS["genai_agentic"]
+                    + ROLE_PRESETS["ml_nlp"]
+                    + ROLE_PRESETS["fde"]
+                )
+            if not keywords:
+                role_filters.append("0")
+                continue
             role_clauses = [f"{normalized_title} LIKE ?" for _ in keywords]
             role_params = [f"%{keyword.lower()}%" for keyword in keywords]
-            role_sql = f"({' OR '.join(role_clauses)}"
-            if role in ("target_all", "ml_nlp"):
-                role_sql += f" OR ({normalized_title} LIKE ? AND {normalized_title} LIKE ?)"
+            if selected_role in ("target_all", "ml_nlp"):
+                role_clauses.append(
+                    f"({normalized_title} LIKE ? AND {normalized_title} LIKE ?)"
+                )
                 role_params.extend(("% ai %", "% software engineer %"))
-            role_sql += ")"
-            clauses.append(role_sql)
+            role_filters.append("(" + " OR ".join(role_clauses) + ")")
             params.extend(role_params)
-
-            if role in ("target_all", "genai_agentic", "ml_nlp", "fde"):
-                exclude_clauses = [f"{normalized_title} LIKE ?" for _ in NON_ENG_EXCLUDE]
-                clauses.append(f"NOT ({' OR '.join(exclude_clauses)})")
-                params.extend(f"%{keyword.lower()}%" for keyword in NON_ENG_EXCLUDE)
+            if selected_role in ("target_all", "genai_agentic", "ml_nlp", "fde"):
+                should_exclude_non_engineering = True
+    if role_filters:
+        clauses.append("(" + " OR ".join(role_filters) + ")")
+    if should_exclude_non_engineering:
+        exclude_clauses = [f"{normalized_title} LIKE ?" for _ in NON_ENG_EXCLUDE]
+        clauses.append(f"NOT ({' OR '.join(exclude_clauses)})")
+        params.extend(f"%{keyword.lower()}%" for keyword in NON_ENG_EXCLUDE)
 
     if location.strip():
         if location.strip().lower() == "india":
@@ -1037,39 +1143,67 @@ def _job_filters_sql(
             [f"% {term} %" for term in terms],
         )
 
-    if remote_type == "remote_any":
-        clauses.append(remote_expr)
-    elif remote_type == "remote_india":
-        terms_sql, terms_params = matching_terms(REMOTE_INDIA_TERMS)
-        clauses.extend((remote_expr, terms_sql))
-        params.extend(terms_params)
-    elif remote_type == "remote_global":
-        global_sql, global_params = matching_terms(REMOTE_GLOBAL_TERMS)
-        exclude_sql, exclude_params = matching_terms(REMOTE_GLOBAL_EXCLUDES)
-        clauses.extend((remote_expr, f"({norm_loc} = ' remote ' OR {global_sql})", f"NOT {exclude_sql}"))
-        params.extend(global_params)
-        params.extend(exclude_params)
-    elif remote_type == "remote_us":
-        terms_sql, terms_params = matching_terms(REMOTE_US_TERMS)
-        clauses.extend((remote_expr, terms_sql))
-        params.extend(terms_params)
-    elif remote_type == "remote_eu":
-        terms_sql, terms_params = matching_terms(REMOTE_EU_TERMS)
-        clauses.extend((remote_expr, terms_sql))
-        params.extend(terms_params)
-    elif remote_type == "remote_flexible":
-        terms_sql, terms_params = matching_terms(REMOTE_FLEXIBLE_TERMS)
-        clauses.extend((remote_expr, terms_sql))
-        params.extend(terms_params)
-    elif remote_type.startswith("custom:"):
-        custom_location = remote_type[len("custom:"):].strip().lower()
-        if custom_location:
-            clauses.append(f"LOWER({p}location) LIKE ?")
-            params.append(f"%{custom_location}%")
-        else:
-            clauses.append("0")
-    elif remote_type != "all":
-        clauses.append("0")
+    def remote_condition(selected_type: str) -> tuple[str, list[str]]:
+        if selected_type == "remote_any":
+            return remote_expr, []
+        if selected_type == "remote_india":
+            terms_sql, terms_params = matching_terms(REMOTE_INDIA_TERMS)
+            return f"({remote_expr} AND {terms_sql})", terms_params
+        if selected_type == "remote_global":
+            global_sql, global_params = matching_terms(REMOTE_GLOBAL_TERMS)
+            exclude_sql, exclude_params = matching_terms(REMOTE_GLOBAL_EXCLUDES)
+            return (
+                f"({remote_expr} AND ({norm_loc} = ' remote ' OR {global_sql}) "
+                f"AND NOT {exclude_sql})",
+                [*global_params, *exclude_params],
+            )
+        remote_terms = {
+            "remote_us": REMOTE_US_TERMS,
+            "remote_eu": REMOTE_EU_TERMS,
+            "remote_flexible": REMOTE_FLEXIBLE_TERMS,
+        }.get(selected_type)
+        if remote_terms:
+            terms_sql, terms_params = matching_terms(remote_terms)
+            return f"({remote_expr} AND {terms_sql})", terms_params
+        if selected_type.startswith("custom:"):
+            custom_location = unquote(selected_type[len("custom:"):]).strip().lower()
+            return (
+                (f"LOWER({p}location) LIKE ?", [f"%{custom_location}%"])
+                if custom_location
+                else ("0", [])
+            )
+        return "0", []
+
+    remote_filters = [
+        remote_condition(value.lower()) for value in _parse_multi(remote_type)
+    ]
+    if remote_filters:
+        clauses.append("(" + " OR ".join(sql for sql, _ in remote_filters) + ")")
+        for _, remote_params in remote_filters:
+            params.extend(remote_params)
+
+    selected_experience = [value.lower() for value in _parse_multi(exp)]
+    if selected_experience:
+        bucket_expression = (
+            f"EXPERIENCE_BUCKET(COALESCE({p}title, ''), "
+            f"COALESCE({p}description, ''), {p}exp_min, {p}exp_max, "
+            f"COALESCE({p}exp_label, ''))"
+        )
+        band_expression = (
+            f"EXPERIENCE_BAND(COALESCE({p}title, ''), "
+            f"COALESCE({p}description, ''), {p}exp_min, {p}exp_max)"
+        )
+        selected_conditions = []
+        for value in selected_experience:
+            if value in EXP_PATTERNS or value == "unspecified":
+                selected_conditions.append((f"{bucket_expression} = ?", [value]))
+            elif value in ("under5", "over5"):
+                selected_conditions.append((f"{band_expression} = ?", [value]))
+            else:
+                selected_conditions.append(("0", []))
+        clauses.append("(" + " OR ".join(sql for sql, _ in selected_conditions) + ")")
+        for _, experience_params in selected_conditions:
+            params.extend(experience_params)
 
     excluded_locations = []
     for term in exclude_loc.split(","):
@@ -1081,6 +1215,20 @@ def _job_filters_sql(
             "NOT (" + " OR ".join(f"{norm_loc} LIKE ?" for _ in excluded_locations) + ")"
         )
         params.extend(f"% {term} %" for term in excluded_locations)
+
+    selected_statuses = [
+        value.lower()
+        for value in _parse_multi(applied_status)
+        if value.lower() in ("applied", "not_applied")
+    ]
+    if selected_statuses:
+        placeholders = ", ".join("?" for _ in selected_statuses)
+        clauses.append(
+            f"COALESCE({p}applied_status, 'not_applied') IN ({placeholders})"
+        )
+        params.extend(selected_statuses)
+    elif _parse_multi(applied_status):
+        clauses.append("0")
 
     return (" AND " + " AND ".join(clauses), params) if clauses else ("", [])
 
@@ -1169,22 +1317,62 @@ def _experience_band(
     return None
 
 
+def _experience_bucket(
+    title: str,
+    desc: str = "",
+    exp_min: int | float | None = None,
+    exp_max: int | float | None = None,
+    stored_label: str = "",
+) -> str:
+    text = html.unescape(re.sub(r"<[^>]*>", " ", f"{title} {desc}"))
+    stored = str(stored_label or "").strip().lower()
+    bucket = next(
+        (name for name in EXP_PATTERNS if stored.startswith(name)),
+        None,
+    )
+    if bucket is None and (exp_min is not None or exp_max is not None):
+        try:
+            minimum = float(exp_min) if exp_min is not None else None
+        except (TypeError, ValueError):
+            minimum = None
+        try:
+            maximum = float(exp_max) if exp_max is not None else None
+        except (TypeError, ValueError):
+            maximum = None
+        if maximum is not None and maximum <= 1:
+            bucket = "0-1"
+        elif minimum is not None and minimum >= 3:
+            bucket = "3+"
+        elif minimum is not None and minimum >= 2:
+            bucket = "2-3"
+        elif minimum is not None or maximum is not None:
+            bucket = "1-2"
+    if bucket is None:
+        bucket = next(
+            (name for name, pattern in EXP_PATTERNS.items() if pattern.search(text)),
+            None,
+        )
+    return bucket or "unspecified"
+
+
 def _matches_exp(
     title: str,
     exp: str,
     desc: str = "",
     exp_min: int | float | None = None,
     exp_max: int | float | None = None,
+    stored_label: str = "",
 ) -> bool:
-    if exp == "all":
+    selected = [value.lower() for value in _parse_multi(exp)]
+    if not selected:
         return True
     band = _experience_band(title, desc, exp_min, exp_max)
-    if exp == "unspecified":
-        return band is None
-    if exp in ("under5", "over5"):
-        return band == exp
-    pat = EXP_PATTERNS.get(exp)
-    return bool(pat and pat.search(f"{title} {desc}"))
+    if "under5" in selected and band == "under5":
+        return True
+    if "over5" in selected and band == "over5":
+        return True
+    bucket = _experience_bucket(title, desc, exp_min, exp_max, stored_label)
+    return bucket in selected
 
 
 def _exp_label(
@@ -1215,12 +1403,18 @@ def search_jobs(
     limit: int = Query(300, ge=1, le=2000),
     remote_type: str = "all",
     exclude_loc: str = "",
+    applied_status: str = "all",
 ):
     clause, extra = _ats_clause(ats)
     job_filter_sql, job_filter_params = _job_filters_sql(
-        role, location, remote_type, exclude_loc
+        role,
+        location,
+        remote_type,
+        exclude_loc,
+        applied_status=applied_status,
+        exp=exp,
     )
-    sql = f"SELECT ats, company_name, title, location, absolute_url, updated_at, description, exp_min, exp_max, exp_label FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
+    sql = f"SELECT id, ats, company_name, title, location, absolute_url, updated_at, description, exp_min, exp_max, exp_label, COALESCE(applied_status, 'not_applied') AS applied_status FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
     with get_db() as conn:
         rows = conn.execute(
             sql,
@@ -1233,13 +1427,36 @@ def search_jobs(
         exp_min = d.pop("exp_min", None)
         exp_max = d.pop("exp_max", None)
         stored_exp_label = d.pop("exp_label", "")
-        if not _matches_exp(d["title"], exp, description, exp_min, exp_max):
+        if not _matches_exp(
+            d["title"], exp, description, exp_min, exp_max, stored_exp_label
+        ):
             continue
         d["exp_label"] = _exp_label(
             d["title"], description, exp_min, exp_max, stored_exp_label
         )
         results.append(d)
     return results
+
+
+@app.post("/api/jobs/status")
+def update_job_status(payload: dict[str, object]):
+    job_id = payload.get("id")
+    status = payload.get("status")
+    if not isinstance(job_id, str) or not job_id.strip():
+        raise HTTPException(status_code=422, detail="A job id is required")
+    if not isinstance(status, str) or status not in ("applied", "not_applied"):
+        raise HTTPException(
+            status_code=422,
+            detail="Status must be 'applied' or 'not_applied'",
+        )
+    with get_db() as conn:
+        cursor = conn.execute(
+            "UPDATE jobs SET applied_status = ? WHERE id = ?",
+            (status, job_id),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Job not found")
+    return {"ok": True, "id": job_id, "status": status}
 
 
 @app.get("/api/remote-types")
@@ -1277,13 +1494,24 @@ def export_xlsx(
     q: str = "",
     min_jobs: int = 0,
     include_jobs: bool = True,
+    job_q: str = "",
+    location: str = "",
+    role: str = "all",
+    exp: str = "all",
     remote_type: str = "all",
     exclude_loc: str = "",
+    applied_status: str = "all",
 ):
     c_clause, c_extra = _ats_clause(ats, "ats")
     j_clause, j_extra = _ats_clause(ats, "j.ats")
     remote_filter_sql, remote_filter_params = _job_filters_sql(
-        "all", remote_type=remote_type, exclude_loc=exclude_loc, p="j."
+        role,
+        location=location,
+        remote_type=remote_type,
+        exclude_loc=exclude_loc,
+        p="j.",
+        applied_status=applied_status,
+        exp=exp,
     )
     with get_db() as conn:
         companies = conn.execute(
@@ -1291,8 +1519,15 @@ def export_xlsx(
             [f"%{q}%", f"%{q}%", min_jobs, *c_extra],
         ).fetchall()
         jobs = conn.execute(
-            f"SELECT j.ats, j.company_name, j.title, j.location, j.absolute_url, j.updated_at FROM jobs j JOIN companies c ON j.ats = c.ats AND j.company_token = c.token WHERE (c.name LIKE ? OR c.token LIKE ?) AND c.job_count >= ? {j_clause}{remote_filter_sql} ORDER BY j.company_name ASC, j.updated_at DESC",
-            [f"%{q}%", f"%{q}%", min_jobs, *j_extra, *remote_filter_params],
+            f"SELECT j.ats, j.company_name, j.title, j.location, j.absolute_url, j.updated_at, COALESCE(j.applied_status, 'not_applied') AS applied_status FROM jobs j JOIN companies c ON j.ats = c.ats AND j.company_token = c.token WHERE (c.name LIKE ? OR c.token LIKE ?) AND c.job_count >= ? {j_clause}{remote_filter_sql} AND j.title LIKE ? ORDER BY j.company_name ASC, j.updated_at DESC",
+            [
+                f"%{q}%",
+                f"%{q}%",
+                min_jobs,
+                *j_extra,
+                *remote_filter_params,
+                f"%{job_q}%",
+            ],
         ).fetchall() if include_jobs else []
 
     wb = Workbook()
@@ -1315,13 +1550,13 @@ def export_xlsx(
 
     if include_jobs:
         ws2 = wb.create_sheet("Live Jobs")
-        _style_sheet(ws2, ["ATS", "Company", "Role Title", "Location", "Apply Link", "Updated At"], [15, 28, 42, 28, 48, 26])
+        _style_sheet(ws2, ["ATS", "Company", "Role Title", "Location", "Apply Link", "Updated At", "Applied Status"], [15, 28, 42, 28, 48, 26, 18])
         for i, j in enumerate(jobs, start=2):
-            ws2.append([j["ats"].title(), j["company_name"], j["title"], j["location"], j["absolute_url"], j["updated_at"]])
+            ws2.append([j["ats"].title(), j["company_name"], j["title"], j["location"], j["absolute_url"], j["updated_at"], j["applied_status"]])
             ws2.cell(row=i, column=5).hyperlink = j["absolute_url"]
             ws2.cell(row=i, column=5).font = link
             if i % 2 == 0:
-                for col in range(1, 7):
+                for col in range(1, 8):
                     ws2.cell(row=i, column=col).fill = zebra
         ws2.auto_filter.ref = ws2.dimensions
 
@@ -1338,4 +1573,4 @@ def export_xlsx(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", "8000")))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -9,7 +10,8 @@ from fastapi import APIRouter, BackgroundTasks, Query
 
 from freehire_module import _experience_fields
 
-DB_PATH = "ats_finder.db"
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "ats_finder.db"
 HIMALAYAS_API_URL = "https://himalayas.app/jobs/api/search"
 REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
 
@@ -235,6 +237,7 @@ def _init_database() -> None:
             "exp_min": "ALTER TABLE jobs ADD COLUMN exp_min INTEGER",
             "exp_max": "ALTER TABLE jobs ADD COLUMN exp_max INTEGER",
             "exp_label": "ALTER TABLE jobs ADD COLUMN exp_label TEXT NOT NULL DEFAULT 'Unspecified'",
+            "applied_status": "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'",
         }
         for column, statement in migrations.items():
             if column not in columns:

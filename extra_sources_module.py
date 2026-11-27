@@ -6,6 +6,7 @@ import math
 import re
 import sqlite3
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -29,7 +30,8 @@ except ImportError as exc:
 else:
     _ats_scrapers_import_error = ""
 
-DB_PATH = "ats_finder.db"
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "ats_finder.db"
 REMOTEOK_API_URL = "https://remoteok.com/api"
 ARBEITNOW_API_URL = "https://www.arbeitnow.com/api/job-board-api"
 JOBSPY_SITES = {"naukri", "linkedin", "indeed", "glassdoor"}
@@ -398,6 +400,11 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
     companies: dict[tuple[str, str], dict[str, str]] = {}
     now = datetime.now(timezone.utc).isoformat()
     with sqlite3.connect(DB_PATH) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+        if "applied_status" not in columns:
+            conn.execute(
+                "ALTER TABLE jobs ADD COLUMN applied_status TEXT DEFAULT 'not_applied'"
+            )
         for job in jobs:
             key = (job["ats"], job["company_token"])
             company = companies.setdefault(key, {
