@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Query
+from sync_tracking import due_sources, mark_sources_synced
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -42,6 +43,8 @@ sync_state: dict[str, Any] = {
     "stage": "idle",
     "fetched_jobs": 0,
     "saved_companies": 0,
+    "synced_sources": [],
+    "skipped_sources": [],
     "error": None,
 }
 
@@ -338,18 +341,34 @@ def _save_jobs(jobs: list[dict[str, Any]]) -> int:
     return len(companies)
 
 
-async def _run_sync(q: str, country: str, remote_only: bool, limit: int) -> list[dict[str, Any]]:
+async def _run_sync(
+    q: str,
+    country: str,
+    remote_only: bool,
+    limit: int,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    fetch_sources, skipped_sources = due_sources(
+        "freehire", ["freehire"], force=force
+    )
     sync_state.update({
         "running": True,
         "stage": "fetching",
         "fetched_jobs": 0,
         "saved_companies": 0,
+        "synced_sources": [],
+        "skipped_sources": skipped_sources,
         "error": None,
     })
     try:
+        if not fetch_sources:
+            sync_state["stage"] = "skipped (synced within 24 hours)"
+            return []
         jobs = await _fetch_jobs(q, country, remote_only, limit)
         sync_state["stage"] = "saving"
         sync_state["saved_companies"] = _save_jobs(jobs)
+        mark_sources_synced("freehire", fetch_sources)
+        sync_state["synced_sources"] = fetch_sources
         sync_state["stage"] = "complete"
         return jobs
     except Exception as exc:
@@ -367,6 +386,7 @@ async def start_sync(
     country: str = Query("IN", min_length=2, max_length=3),
     remote_only: bool = Query(False),
     limit: int = Query(100, ge=1, le=500),
+    force: bool = Query(False),
 ):
     if sync_state["running"]:
         return {"status": "already_running", "state": dict(sync_state)}
@@ -377,7 +397,7 @@ async def start_sync(
         "saved_companies": 0,
         "error": None,
     })
-    background_tasks.add_task(_run_sync, q, country, remote_only, limit)
+    background_tasks.add_task(_run_sync, q, country, remote_only, limit, force)
     return {"status": "started"}
 
 
@@ -440,7 +460,7 @@ def main() -> None:
     parser.add_argument("--xlsx", help="Optional path for a formatted Excel export")
     args = parser.parse_args()
 
-    jobs = asyncio.run(_run_sync(args.q, args.country, args.remote, args.limit))
+    jobs = asyncio.run(_run_sync(args.q, args.country, args.remote, args.limit, True))
     if args.xlsx:
         _write_xlsx(args.xlsx, jobs)
     print(f"Fetched {len(jobs)} Freehire jobs; saved {sync_state['saved_companies']} companies.")

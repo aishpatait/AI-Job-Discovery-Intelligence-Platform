@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from sync_tracking import due_sources, mark_sources_synced
 
 from freehire_module import _experience_fields
 
@@ -79,6 +80,8 @@ sync_state: dict[str, Any] = {
     "stage": "idle",
     "fetched_jobs": 0,
     "saved_companies": 0,
+    "synced_sources": [],
+    "skipped_sources": [],
     "error": None,
 }
 
@@ -597,15 +600,31 @@ async def _run_sync(
     hours_old: int,
     remote_only: bool,
     limit: int,
+    force: bool = False,
 ) -> None:
+    requested_sources = {
+        "jobspy": ["jobspy"],
+        "ats_scrapers": ["ats_scrapers"],
+        "remoteok": ["remoteok"],
+        "arbeitnow": ["arbeitnow"],
+        "all_json": ["remoteok", "arbeitnow"],
+    }[source]
+    fetch_sources, skipped_sources = due_sources(
+        "extra", requested_sources, force=force
+    )
     sync_state.update({
         "running": True,
         "stage": "fetching",
         "fetched_jobs": 0,
         "saved_companies": 0,
+        "synced_sources": [],
+        "skipped_sources": skipped_sources,
         "error": None,
     })
     try:
+        if not fetch_sources:
+            sync_state["stage"] = "skipped (synced within 24 hours)"
+            return
         jobs: list[dict[str, Any]] = []
         selected_sites = [site.strip().lower() for site in sites.split(",") if site.strip()]
         async with httpx.AsyncClient(
@@ -613,26 +632,28 @@ async def _run_sync(
             follow_redirects=True,
             timeout=30.0,
         ) as client:
-            if source == "jobspy":
+            if "jobspy" in fetch_sources:
                 sync_state["stage"] = "fetching JobSpy"
                 jobs = await _fetch_jobspy(selected_sites, q, location, hours_old, remote_only, limit)
                 sync_state["fetched_jobs"] = len(jobs)
-            elif source == "ats_scrapers":
+            elif "ats_scrapers" in fetch_sources:
                 sync_state["stage"] = "fetching ATS-Scrapers"
                 jobs = await _fetch_ats_scrapers(q, remote_only, limit)
                 sync_state["fetched_jobs"] = len(jobs)
             else:
-                if source in {"remoteok", "all_json"}:
+                if "remoteok" in fetch_sources:
                     sync_state["stage"] = "fetching RemoteOK"
                     jobs.extend(await _fetch_remoteok(client, q, limit))
                     sync_state["fetched_jobs"] = len(jobs)
-                if source in {"arbeitnow", "all_json"}:
+                if "arbeitnow" in fetch_sources:
                     sync_state["stage"] = "fetching Arbeitnow"
                     jobs.extend(await _fetch_arbeitnow(client, q, remote_only, limit))
                     sync_state["fetched_jobs"] = len(jobs)
         sync_state["fetched_jobs"] = len(jobs)
         sync_state["stage"] = "saving"
         sync_state["saved_companies"] = _save_jobs(jobs)
+        mark_sources_synced("extra", fetch_sources)
+        sync_state["synced_sources"] = fetch_sources
         sync_state["stage"] = "complete"
     except Exception as exc:
         sync_state["stage"] = "failed"
@@ -654,6 +675,7 @@ async def start_sync(
     hours_old: int = Query(72, ge=1, le=720),
     remote_only: bool = Query(False),
     limit: int = Query(50, ge=10, le=300),
+    force: bool = Query(False),
 ) -> dict[str, Any]:
     selected_sites = [site.strip().lower() for site in sites.split(",") if site.strip()]
     if source == "jobspy":
@@ -683,6 +705,7 @@ async def start_sync(
         hours_old,
         remote_only,
         limit,
+        force,
     )
     return {"status": "started"}
 

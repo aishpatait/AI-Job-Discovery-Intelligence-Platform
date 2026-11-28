@@ -89,6 +89,13 @@
     .fetch-source-options { display: flex; flex-wrap: wrap; gap: 10px 16px; }
     .fetch-action { display: flex; align-items: center; gap: 10px; }
     .fetch-action button { display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-width: 150px; }
+    .auto-fetch-banner { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; padding: 10px 14px; border: 1px solid #f1d89c; border-radius: 10px; background: #fffaf0; color: #79550b; font-size: 12px; }
+    .auto-fetch-banner[hidden] { display: none; }
+    .auto-fetch-banner .spinner { width: 14px; height: 14px; border-width: 2px; border-color: #f0dfb8; border-top-color: #9a6a0a; }
+    .auto-fetch-banner span:nth-child(2) { flex: 1; }
+    .auto-fetch-banner button { min-height: 29px; padding: 5px 10px; border-color: #ead9b4; background: #fff; color: #79550b; font-size: 11px; }
+    .auto-fetch-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 0 0 14px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 10px; background: #f8faff; }
+    .auto-fetch-settings input[type="number"] { width: 82px; min-height: 32px; padding: 5px 7px; }
     .unified-status { grid-column: 1 / -1; min-height: 18px; color: var(--muted); font-size: 12px; }
     .tabs { display: flex; gap: 7px; padding: 4px; border: 1px solid var(--line); border-radius: 11px; background: #eaf0f8; }
     .tabs button { min-height: 36px; padding: 8px 15px; border: 0; background: transparent; color: #64748b; }
@@ -125,6 +132,9 @@
     .table-loading { display: none; align-items: center; gap: 8px; padding: 8px 12px; color: #64748b; font-size: 11px; }
     .table-scroll.is-loading .table-loading { display: flex; }
     .table-scroll.is-loading tbody { opacity: .42; }
+    .table-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin: 12px 0 4px; color: var(--muted); font-size: 12px; }
+    .table-pagination button { min-height: 31px; padding: 6px 12px; }
+    .table-pagination button:disabled { opacity: .5; cursor: not-allowed; }
     table { width: 100%; min-width: 760px; margin-top: 14px; border-collapse: separate; border-spacing: 0; font-size: 13px; }
     th, td { padding: 12px 13px; border-bottom: 1px solid #edf0f5; text-align: left; vertical-align: middle; }
     th { position: sticky; top: 0; background: #f8faff; color: #65728a; font-size: 10px; font-weight: 750; letter-spacing: .07em; text-transform: uppercase; }
@@ -142,6 +152,7 @@
     .spinner-on-dark { border-color: rgba(255,255,255,.35); border-top-color: #fff; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .job-status-select { width: auto; min-height: 31px; padding: 5px 8px; border-color: #d7dfeb; font-size: 11px; }
+    #directLetterSelector { width: auto; min-width: 150px; min-height: 34px; padding: 6px 9px; font-size: 12px; }
     .job-status-select.is-applied { border-color: #b7dfc2; background: #effaf2; color: #166534; }
     .ats-greenhouse { background: #dcfce7; color: #166534; }
     .ats-ashby { background: #ede9fe; color: #5b21b6; }
@@ -209,23 +220,29 @@
 
   <section class="fetch-control-bar" aria-label="Fetch jobs from sources">
     <div>
-      <h2>Fetch Jobs</h2>
+      <h2>Sync Live Jobs</h2>
       <div class="fetch-source-options">
-        <label class="check-label"><input id="fetchAtsBoards" type="checkbox" checked /> ATS Boards</label>
+        <label class="check-label"><input id="fetchAtsBoards" type="checkbox" checked /> Core ATS boards</label>
         <label class="check-label"><input id="fetchFreehire" type="checkbox" checked /> Freehire</label>
         <label class="check-label"><input id="fetchRemoteBoards" type="checkbox" checked /> Himalayas / Remotive</label>
         <label class="check-label"><input id="fetchDirect" type="checkbox" checked /> Direct AI Careers</label>
         <label class="check-label"><input id="fetchExtra" type="checkbox" checked /> Extra Sources (JobSpy / RemoteOK / Arbeitnow)</label>
       </div>
+      <label class="check-label"><input id="forceRefresh" type="checkbox" /> Force refresh (ignore the 24-hour cooldown)</label>
     </div>
     <div class="fetch-action">
       <button id="fetchJobsBtn" type="button" onclick="runFetchJobs()">
         <span id="fetchJobsSpinner" class="spinner spinner-on-dark" hidden aria-hidden="true"></span>
-        <span>Fetch Jobs</span>
+        <span>Sync Live Jobs</span>
       </button>
     </div>
-    <div id="fetchJobsStatus" class="unified-status" role="status" aria-live="polite">Choose one or more sources, then fetch jobs.</div>
+    <div id="fetchJobsStatus" class="unified-status" role="status" aria-live="polite">Live sync skips companies synced within 24 hours and recently dead boards. Use Discover New Boards for Common Crawl / Wayback or Direct A–Z discovery.</div>
   </section>
+  <div id="autoFetchBanner" class="auto-fetch-banner" role="status" aria-live="polite" hidden>
+    <span class="spinner" aria-hidden="true"></span>
+    <span id="autoFetchBannerText"></span>
+    <button id="autoFetchStop" type="button" onclick="stopAutoFetch()">Stop</button>
+  </div>
 
   <details class="module-panel">
     <summary>
@@ -236,9 +253,20 @@
       <span>Options</span>
     </summary>
     <div class="module-grid">
+      <section class="card tool-card tool-card--wide">
+        <h2>Startup Auto-Fetch</h2>
+        <p>Sequentially sync due live-job sources after startup. Each company/source is checked at most once per 24 hours.</p>
+        <div class="auto-fetch-settings">
+          <label class="check-label"><input id="autoFetchEnabled" type="checkbox" onchange="saveAutoFetchConfig()" /> Auto-fetch on startup</label>
+          <label class="check-label" for="autoFetchCooldown">Cooldown (hours)
+            <input id="autoFetchCooldown" type="number" min="1" max="720" value="24" onchange="saveAutoFetchConfig()" />
+          </label>
+          <span id="autoFetchConfigStatus" class="unified-status" role="status" aria-live="polite"></span>
+        </div>
+      </section>
       <section class="card tool-card">
-        <h2>ATS Discovery</h2>
-        <p>Find company boards through Common Crawl and the Wayback Machine.</p>
+        <h2>Discover New Boards (Manual)</h2>
+        <p>Rare board discovery only: use Common Crawl / Wayback, then verify discovered boards. Regular live sync never runs CDX or slug discovery.</p>
         <div class="field-grid">
           <div class="field">
             <label for="crawlAts">ATS platform</label>
@@ -280,6 +308,7 @@
         </div>
         <div class="control-row">
           <label class="check-label"><input id="deep" type="checkbox" /> Deep crawl</label>
+          <button id="discoverBoardsBtn" type="button" onclick="discoverNewBoards()">Discover New Boards</button>
         </div>
       </section>
 
@@ -376,8 +405,8 @@
       </section>
 
       <section class="card tool-card tool-card--wide">
-        <h2>Direct AI Career Pages</h2>
-        <p>Find non-ATS career pages from startup, hiring, and .ai-domain sources.</p>
+        <h2>Direct Career Boards</h2>
+        <p>Discovery is manual and rotates A–Z. Live sync only fetches verified structured boards that are due for a 24-hour refresh.</p>
         <div class="field-grid">
           <div class="field field--wide">
             <label>Discovery sources</label>
@@ -391,18 +420,14 @@
             <label for="directLimit">Company limit</label>
             <input id="directLimit" type="number" value="150" min="20" max="5000" title="Maximum companies to check (20-5000)" />
           </div>
-          <div class="field">
-            <label for="directInterval">Auto-discover interval (hours)</label>
-            <input id="directInterval" type="number" value="12" min="1" max="168" />
-          </div>
         </div>
         <div class="control-row">
-          <label class="check-label"><input id="directAuto" type="checkbox" onchange="setDirectAuto()" /> Enable auto-discovery</label>
           <label class="check-label"><input id="directUseBrowser" type="checkbox" /> Use headless browser for JS pages (Playwright)</label>
+          <button type="button" onclick="discoverDirectSources()">Discover Startup Sources (YC / HN / .ai)</button>
         </div>
         <div class="field-grid" style="margin-top: 18px; padding-top: 17px; border-top: 1px solid var(--line);">
           <div class="field">
-            <label for="enrichAts">Enrich existing companies</label>
+            <label for="enrichAts">Company source filter</label>
             <select id="enrichAts">
         <option value="all">All Saved Companies</option>
         <option value="naukri">Naukri</option>
@@ -418,18 +443,30 @@
       </select>
           </div>
           <div class="field">
-            <label for="enrichLimit">Company limit</label>
-            <input id="enrichLimit" type="number" value="500" min="1" max="5000" title="Number of unchecked companies to process (1-5000)" />
+            <label for="enrichLimit">Discovery batch size</label>
+            <select id="enrichLimit" title="Number of unchecked companies to process">
+              <option value="200">200 companies</option>
+              <option value="500" selected>500 companies</option>
+              <option value="1000">1,000 companies</option>
+              <option value="0">All remaining</option>
+            </select>
           </div>
           <div class="field field--wide">
             <div class="control-row" style="margin-top: 0;">
-              <label class="check-label"><input id="enrichScrapeJobs" type="checkbox" checked /> Also scrape AI jobs</label>
-              <button id="enrichBtn" type="button" onclick="enrichDbCompanies()">Enrich Next Unchecked Batch</button>
-              <button id="enrichAllBtn" type="button" onclick="enrichDbCompanies(5000)">Enrich All Remaining (up to 5000)</button>
+              <label class="check-label" for="directLetterSelector">Letter
+                <select id="directLetterSelector" onchange="updateDirectLetterSelection()">
+                  <option value="auto">Auto — Next: A</option>
+                </select>
+              </label>
+              <button id="careerDiscoverBtn" type="button" onclick="discoverCareerUrls()">Discover Career URLs (Next: A)</button>
+              <button id="careerSyncBtn" type="button" onclick="syncVerifiedCareers()">Sync Live Jobs (Verified Boards)</button>
+              <button id="careerStopBtn" type="button" onclick="stopCareerOperation()" disabled>Stop after this batch</button>
             </div>
           </div>
           <div class="field field--wide">
-            <div id="enrichProgress" class="unified-status" role="status" aria-live="polite">0 / 0 companies checked</div>
+            <div id="enrichProgress" class="unified-status" role="status" aria-live="polite">Checked 0 / 0 — 0 remaining</div>
+            <div id="directLetterStatus" class="badge" role="status" aria-live="polite">Next letter: A</div>
+            <div id="careerTypeBreakdown" class="badge" role="status" aria-live="polite">ats_api: 0 · json_ld: 0 · not_found: 0</div>
           </div>
         </div>
       </section>
@@ -518,7 +555,7 @@
       <div class="filters">
         <div class="field">
           <label for="jobAtsFilter">ATS or source</label>
-          <select id="jobAtsFilter" onchange="loadJobs()">
+          <select id="jobAtsFilter" onchange="debounceLoadJobs()">
         <option value="all">All ATS</option>
         <option value="india">Indian ATS Only</option>
         <option value="freehire">Freehire (Aggregator)</option>
@@ -549,7 +586,7 @@
         </div>
         <div class="field">
           <label for="jobRoleFilter">Role category</label>
-          <select id="jobRoleFilter" onchange="loadJobs()">
+          <select id="jobRoleFilter" onchange="debounceLoadJobs()">
         <option value="target_all" selected>All AI + GenAI + ML + FDE</option>
         <option value="genai_agentic">GenAI / Agentic AI / LLM</option>
         <option value="ml_nlp">ML / AI / NLP</option>
@@ -561,7 +598,7 @@
         </div>
         <div class="field">
           <label for="jobExpFilter">Experience</label>
-          <select id="jobExpFilter" onchange="loadJobs()">
+          <select id="jobExpFilter" onchange="debounceLoadJobs()">
         <option value="0-1">0–1 years</option>
         <option value="1-2">1–2 years</option>
         <option value="2-3">2–3 years</option>
@@ -571,7 +608,7 @@
         </div>
         <div class="field">
           <label for="jobAppliedFilter">Applied status</label>
-          <select id="jobAppliedFilter" onchange="loadJobs()">
+          <select id="jobAppliedFilter" onchange="debounceLoadJobs()">
             <option value="all">All Statuses</option>
             <option value="not_applied">Not Applied Yet</option>
             <option value="applied">Applied</option>
@@ -605,7 +642,7 @@
         </div>
         <div class="field">
           <label for="jobRemoteFilter">Work arrangement</label>
-          <select id="jobRemoteFilter" onchange="loadJobs()">
+          <select id="jobRemoteFilter" onchange="debounceLoadJobs()">
         <option value="all">All Locations</option>
         <option value="remote_any">Any Remote</option>
         <option value="remote_india">Remote — India</option>
@@ -631,6 +668,11 @@
           <thead><tr><th>ATS</th><th>Company</th><th>Role</th><th>Experience</th><th>Location</th><th>Apply</th><th>Status</th></tr></thead>
           <tbody id="jobsBody"></tbody>
         </table>
+        <div class="table-pagination" role="navigation" aria-label="Live jobs pagination">
+          <button id="jobsPrev" type="button" onclick="changeJobsPage(-1)" disabled>Prev</button>
+          <span id="jobsPageLabel" aria-live="polite">Page 1</span>
+          <button id="jobsNext" type="button" onclick="changeJobsPage(1)" disabled>Next</button>
+        </div>
       </div>
     </section>
   </main>
@@ -638,8 +680,15 @@
   <script>
     let currentTab = "companies";
     let directWasRunning = false;
+    let directRunUsesAutoCursor = false;
+    let directNextLetter = "A";
+    let directLetterCounts = {};
+    let autoFetchCompletedCount = 0;
+    let autoFetchWasRunning = false;
     let jobsController;
     let companiesController;
+    let jobsPage = 1;
+    const JOBS_PAGE_SIZE = 100;
     let jobLoadDebounce;
     let companyLoadDebounce;
     let unifiedSyncRunning = false;
@@ -884,14 +933,12 @@
       if (document.getElementById("fetchAtsBoards").checked) {
         const params = new URLSearchParams({
           ats: document.getElementById("crawlAts").value,
-          source: document.getElementById("source").value,
           limit: document.getElementById("limit").value || "2000",
-          prefixes: document.getElementById("prefixes").value.trim() || "a-z",
-          deep: String(document.getElementById("deep").checked)
+          force: String(document.getElementById("forceRefresh").checked)
         });
         sources.push({
-          label: "ATS Boards",
-          startUrl: `/api/discover?${params}`,
+          label: "Core ATS live jobs",
+          startUrl: `/api/sync?${params}`,
           statusUrl: "/api/status"
         });
       }
@@ -900,7 +947,8 @@
           q: document.getElementById("fhQuery").value.trim(),
           country: document.getElementById("fhCountry").value.trim() || "IN",
           remote_only: String(document.getElementById("fhRemote").checked),
-          limit: document.getElementById("fhLimit").value || "100"
+          limit: document.getElementById("fhLimit").value || "100",
+          force: String(document.getElementById("forceRefresh").checked)
         });
         sources.push({
           label: "Freehire",
@@ -914,7 +962,8 @@
           q: document.getElementById("boardsQuery").value.trim(),
           country: document.getElementById("boardsCountry").value.trim(),
           worldwide: String(document.getElementById("boardsWorldwide").checked),
-          limit: document.getElementById("boardsLimit").value || "100"
+          limit: document.getElementById("boardsLimit").value || "100",
+          force: String(document.getElementById("forceRefresh").checked)
         });
         sources.push({
           label: "Himalayas / Remotive",
@@ -923,20 +972,17 @@
         });
       }
       if (document.getElementById("fetchDirect").checked) {
-        const selectedSources = [
-          ["yc", document.getElementById("directSourceYc").checked],
-          ["hn", document.getElementById("directSourceHn").checked],
-          ["dotai", document.getElementById("directSourceDotai").checked]
-        ].filter(([, selected]) => selected).map(([source]) => source);
-        if (!selectedSources.length) throw new Error("Select at least one Direct AI Careers discovery source.");
         const params = new URLSearchParams({
-          sources: selectedSources.join(","),
-          limit: document.getElementById("directLimit").value || "150",
-          skip_existing: "true",
+          source_ats: getMultiValues("enrichAts"),
+          limit: "5000",
+          include_unstructured: "false",
+          letter: "all",
+          force: String(document.getElementById("forceRefresh").checked),
+          mode: "verified",
           use_browser: String(document.getElementById("directUseBrowser").checked)
         });
         sources.push({
-          label: "Direct AI Careers",
+          label: "Direct Career live jobs",
           startUrl: `/api/direct/sync?${params}`,
           statusUrl: "/api/direct/status"
         });
@@ -949,7 +995,8 @@
           location: document.getElementById("exLoc").value.trim() || "India",
           hours_old: document.getElementById("exHours").value || "72",
           remote_only: String(document.getElementById("exRemote").checked),
-          limit: document.getElementById("exLimit").value || "50"
+          limit: document.getElementById("exLimit").value || "50",
+          force: String(document.getElementById("forceRefresh").checked)
         });
         sources.push({
           label: "Extra Sources",
@@ -960,6 +1007,18 @@
       return sources;
     }
 
+    function syncSummary(status) {
+      if (status.companies_synced !== undefined) {
+        return `synced ${status.companies_synced}; failed ${status.companies_failed || 0}; skipped already synced <24h: ${status.skipped_recent || 0}; skipped dead: ${status.skipped_dead || 0}`;
+      }
+      const skipped = status.skipped_sources || [];
+      const synced = status.synced_sources || [];
+      if (skipped.length || synced.length) {
+        return `synced sources: ${synced.join(", ") || "none"}; skipped within 24h: ${skipped.join(", ") || "none"}`;
+      }
+      return "";
+    }
+
     async function runSyncSource(source, index, total) {
       const statusLine = document.getElementById("fetchJobsStatus");
       const prefix = `Syncing ${source.label} (${index}/${total})`;
@@ -968,18 +1027,84 @@
       await sleep(800);
       while (true) {
         const status = await responseJson(await fetch(source.statusUrl), `Checking ${source.label} status`);
+        source.summary = syncSummary(status);
         if (status.running === false) {
           if (status.error) {
             const error = new Error(status.error);
             error.sourceCompleted = true;
             throw error;
           }
+          if (source.refreshCursor) {
+            await refreshDirectCursor();
+            updateDirectLetterSelection();
+          }
           return;
         }
         if (status.running !== true) throw new Error(`${source.label} returned an invalid sync status`);
-        statusLine.textContent = `${prefix}... ${status.stage || "running"}`;
+        statusLine.textContent =
+          `${prefix}... ${status.stage || "running"}${source.summary ? ` · ${source.summary}` : ""}`;
         await sleep(1500);
       }
+    }
+
+    async function discoverNewBoards() {
+      if (unifiedSyncRunning) return;
+      const params = new URLSearchParams({
+        ats: document.getElementById("crawlAts").value,
+        source: document.getElementById("source").value,
+        limit: document.getElementById("limit").value || "2000",
+        prefixes: document.getElementById("prefixes").value.trim() || "a-z",
+        deep: String(document.getElementById("deep").checked)
+      });
+      const source = {
+        label: "Discover New Boards",
+        startUrl: `/api/discover?${params}`,
+        statusUrl: "/api/status"
+      };
+      const button = document.getElementById("discoverBoardsBtn");
+      const fetchButton = document.getElementById("fetchJobsBtn");
+      const spinner = document.getElementById("fetchJobsSpinner");
+      unifiedSyncRunning = true;
+      button.disabled = true;
+      fetchButton.disabled = true;
+      spinner.hidden = false;
+      try {
+        await runSyncSource(source, 1, 1);
+        await Promise.all([loadJobs(), loadCompanies(), loadRemoteTypes()]);
+        await pollStatus(false, false);
+        setFetchStatus("Board discovery complete. Use Sync Live Jobs to refresh known boards.");
+      } catch (error) {
+        setFetchStatus(`Board discovery failed: ${error.message}`);
+      } finally {
+        unifiedSyncRunning = false;
+        spinner.hidden = true;
+        button.disabled = false;
+        fetchButton.disabled = false;
+      }
+    }
+
+    function discoverDirectSources() {
+      const selectedSources = [
+        ["yc", document.getElementById("directSourceYc").checked],
+        ["hn", document.getElementById("directSourceHn").checked],
+        ["dotai", document.getElementById("directSourceDotai").checked]
+      ].filter(([, selected]) => selected).map(([source]) => source);
+      if (!selectedSources.length) {
+        setFetchStatus("Select at least one startup discovery source.");
+        return;
+      }
+      const params = new URLSearchParams({
+        sources: selectedSources.join(","),
+        limit: document.getElementById("directLimit").value || "150",
+        skip_existing: "true",
+        mode: "source_sync",
+        use_browser: String(document.getElementById("directUseBrowser").checked)
+      });
+      return startCareerOperation(
+        "/api/direct/sync",
+        "Discovering startup career pages",
+        params
+      );
     }
 
     async function runFetchJobs() {
@@ -1020,10 +1145,22 @@
         }
         statusLine.textContent = "Refreshing jobs, companies, and remote types...";
         await Promise.all([loadJobs(), loadCompanies(), loadRemoteTypes()]);
+        if (document.getElementById("fetchDirect").checked) {
+          try {
+            await refreshDirectCursor();
+            updateDirectLetterSelection();
+          } catch (error) {
+            errors.push(`Direct Career Page discovery cursor: ${error.message}`);
+          }
+        }
         await pollStatus(false, false);
         statusLine.textContent = errors.length
           ? `Finished with ${errors.length} source error${errors.length === 1 ? "" : "s"}: ${errors.join(" | ")}`
           : `All ${sources.length} selected source${sources.length === 1 ? "" : "s"} completed.`;
+        const syncSummaries = sources
+          .filter(source => source.summary)
+          .map(source => `${source.label}: ${source.summary}`);
+        if (syncSummaries.length) statusLine.textContent += ` ${syncSummaries.join(" · ")}`;
       } catch (error) {
         statusLine.textContent = `Fetch failed: ${error.message}`;
       } finally {
@@ -1033,48 +1170,211 @@
       }
     }
 
-    async function enrichDbCompanies(limit = null) {
-      const button = document.getElementById("enrichBtn");
-      if (limit !== null) document.getElementById("enrichLimit").value = String(limit);
-      const params = new URLSearchParams({
+    function initializeDirectLetterSelector() {
+      const selector = document.getElementById("directLetterSelector");
+      for (const letter of [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0-9"]) {
+        const option = document.createElement("option");
+        option.value = letter;
+        option.textContent = letter;
+        selector.appendChild(option);
+      }
+    }
+
+    function updateDirectLetterLabels() {
+      const selectedLetter = document.getElementById("directLetterSelector").value || "auto";
+      const label = selectedLetter === "auto"
+        ? `Next: ${directNextLetter}`
+        : `Letter: ${selectedLetter}`;
+      document.getElementById("careerDiscoverBtn").textContent =
+        `Discover Career URLs (${label})`;
+      document.getElementById("careerSyncBtn").textContent =
+        "Sync Live Jobs (Verified Boards)";
+    }
+
+    function updateDirectLetterSelection() {
+      updateDirectLetterLabels();
+      const selectedLetter = document.getElementById("directLetterSelector").value || "auto";
+      const letter = selectedLetter === "auto" ? directNextLetter : selectedLetter;
+      const count = directLetterCounts[letter] || 0;
+      document.getElementById("directLetterStatus").textContent =
+        selectedLetter === "auto"
+          ? `Next letter: ${directNextLetter} · ${count} companies`
+          : `Selected letter: ${selectedLetter} · ${count} companies`;
+    }
+
+    async function refreshDirectCursor() {
+      const cursor = await responseJson(
+        await fetch("/api/direct/cursor"),
+        "Loading Direct Careers cursor"
+      );
+      directNextLetter = cursor.next_letter || "A";
+      directLetterCounts = cursor.letter_counts || {};
+      const autoOption = document.querySelector("#directLetterSelector option[value='auto']");
+      autoOption.textContent = `Auto — Next: ${directNextLetter}`;
+      updateDirectLetterLabels();
+      return cursor;
+    }
+
+    function careerOperationParams() {
+      return new URLSearchParams({
         source_ats: getMultiValues("enrichAts"),
         limit: document.getElementById("enrichLimit").value || "500",
-        only_missing: "false",
-        only_unchecked: "true",
-        scrape_jobs: String(document.getElementById("enrichScrapeJobs").checked),
         use_browser: String(document.getElementById("directUseBrowser").checked)
       });
-      button.disabled = true;
-      document.getElementById("enrichAllBtn").disabled = true;
-      setFetchStatus("Starting DB enrichment...");
+    }
+
+    async function startCareerOperation(path, label, params) {
+      document.getElementById("careerDiscoverBtn").disabled = true;
+      document.getElementById("careerSyncBtn").disabled = true;
+      setFetchStatus(`${label}...`);
       try {
-        const response = await fetch(`/api/direct/enrich-db?${params}`, { method: "POST" });
+        if (path === "/api/direct/discover") {
+          const selectedLetter = document.getElementById("directLetterSelector").value || "auto";
+          directRunUsesAutoCursor = selectedLetter !== "auto";
+          if (directRunUsesAutoCursor) {
+            const cursorParams = new URLSearchParams({ letter: selectedLetter });
+            await responseJson(
+              await fetch(`/api/direct/cursor?${cursorParams}`, { method: "POST" }),
+              "Setting Direct Careers cursor"
+            );
+          }
+          params.set("letter", "auto");
+        } else {
+          directRunUsesAutoCursor = false;
+        }
+        updateDirectLetterLabels();
+        const url = `${path}?${params}`;
+        const response = await fetch(url, { method: "POST" });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.detail || "Unable to start DB enrichment");
+        if (!response.ok) throw new Error(result.detail || `Unable to start ${label.toLowerCase()}`);
         directWasRunning = true;
         pollDirectStatus();
       } catch (error) {
-        button.disabled = false;
-        document.getElementById("enrichAllBtn").disabled = false;
+        directRunUsesAutoCursor = false;
+        document.getElementById("careerDiscoverBtn").disabled = false;
+        document.getElementById("careerSyncBtn").disabled = false;
+        document.getElementById("careerStopBtn").disabled = true;
         setFetchStatus(`Error: ${error.message}`);
       }
     }
 
-    async function setDirectAuto() {
-      const checkbox = document.getElementById("directAuto");
+    function discoverCareerUrls() {
+      const params = careerOperationParams();
+      return startCareerOperation("/api/direct/discover", "Discovering career URLs", params);
+    }
+
+    function syncVerifiedCareers() {
+      const params = careerOperationParams();
+      params.set("mode", "verified");
+      params.set("include_unstructured", "false");
+      params.set("letter", "all");
+      params.set("limit", "5000");
+      params.set("force", String(document.getElementById("forceRefresh").checked));
+      return startCareerOperation("/api/direct/sync", "Syncing verified career pages", params);
+    }
+
+    async function stopCareerOperation() {
+      const button = document.getElementById("careerStopBtn");
+      button.disabled = true;
+      try {
+        const response = await fetch("/api/direct/stop", { method: "POST" });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Unable to stop direct career operation");
+        document.getElementById("fetchJobsStatus").textContent =
+          result.status === "stopping" ? "Stopping after the current batch..." : "No direct career operation is running.";
+      } catch (error) {
+        button.disabled = false;
+        setFetchStatus(`Error: ${error.message}`);
+      }
+    }
+
+    async function saveAutoFetchConfig() {
+      const enabled = document.getElementById("autoFetchEnabled").checked;
+      const cooldownInput = document.getElementById("autoFetchCooldown");
+      const cooldown = Number(cooldownInput.value);
+      if (!Number.isInteger(cooldown) || cooldown < 1 || cooldown > 720) {
+        document.getElementById("autoFetchConfigStatus").textContent =
+          "Cooldown must be between 1 and 720 hours.";
+        return;
+      }
       const params = new URLSearchParams({
-        enabled: String(checkbox.checked),
-        interval_hours: document.getElementById("directInterval").value || "12"
+        enabled: String(enabled),
+        cooldown_hours: String(cooldown)
       });
       try {
-        const response = await fetch(`/api/direct/auto?${params}`, { method: "POST" });
-        const status = await response.json();
-        if (!response.ok) throw new Error(status.detail || "Unable to update auto-discovery");
-        checkbox.checked = status.auto_enabled;
-        pollDirectStatus();
+        const status = await responseJson(
+          await fetch(`/api/auto-fetch/config?${params}`, { method: "POST" }),
+          "Saving auto-fetch settings"
+        );
+        document.getElementById("autoFetchEnabled").checked = status.enabled;
+        document.getElementById("autoFetchCooldown").value = status.cooldown_hours;
+        document.getElementById("autoFetchConfigStatus").textContent =
+          status.enabled === enabled ? "Settings saved." : "Disabled by AUTO_FETCH_ON_STARTUP.";
       } catch (error) {
-        checkbox.checked = !checkbox.checked;
-        setFetchStatus(`Error: ${error.message}`);
+        document.getElementById("autoFetchConfigStatus").textContent =
+          `Unable to save settings: ${error.message}`;
+      }
+    }
+
+    async function stopAutoFetch() {
+      const button = document.getElementById("autoFetchStop");
+      button.disabled = true;
+      try {
+        const result = await responseJson(
+          await fetch("/api/auto-fetch/stop", { method: "POST" }),
+          "Stopping startup auto-fetch"
+        );
+        document.getElementById("autoFetchBannerText").textContent =
+          result.status === "stopping" ? "Stopping after the current source…" : "Auto-fetch is not running.";
+      } catch (error) {
+        button.disabled = false;
+        document.getElementById("autoFetchBannerText").textContent =
+          `Unable to stop auto-fetch: ${error.message}`;
+      }
+    }
+
+    async function refreshAutoFetchData() {
+      await Promise.all([
+        loadJobs(),
+        loadCompanies(),
+        pollStatus(false, false)
+      ]);
+    }
+
+    async function pollAutoFetchStatus() {
+      try {
+        const status = await responseJson(
+          await fetch("/api/auto-fetch/status"),
+          "Checking startup auto-fetch status"
+        );
+        document.getElementById("autoFetchEnabled").checked = status.enabled;
+        document.getElementById("autoFetchCooldown").value = status.cooldown_hours;
+        const banner = document.getElementById("autoFetchBanner");
+        const text = document.getElementById("autoFetchBannerText");
+        banner.hidden = !status.running && !status.scheduled;
+        if (status.running) {
+          text.textContent =
+            `Auto-syncing on startup (${status.step}/${status.total_steps}): ${status.current_source}…`;
+        } else if (status.scheduled) {
+          text.textContent = "Startup auto-fetch will begin shortly…";
+        } else {
+          text.textContent = "";
+        }
+        document.getElementById("autoFetchStop").disabled = !status.running;
+
+        const completedCount = (status.completed_sources || []).length;
+        const sourceCompleted = completedCount > autoFetchCompletedCount;
+        const justFinished = autoFetchWasRunning && !status.running;
+        autoFetchCompletedCount = completedCount;
+        autoFetchWasRunning = status.running;
+        if (sourceCompleted || justFinished) await refreshAutoFetchData();
+        if (status.running || status.scheduled) {
+          setTimeout(pollAutoFetchStatus, 2000);
+        }
+      } catch (error) {
+        document.getElementById("autoFetchBanner").hidden = true;
+        document.getElementById("autoFetchConfigStatus").textContent =
+          `Unable to read auto-fetch status: ${error.message}`;
       }
     }
 
@@ -1083,32 +1383,62 @@
         const response = await fetch("/api/direct/status");
         const status = await response.json();
         if (!response.ok) throw new Error(status.detail || "Unable to read direct discovery status");
-        document.getElementById("directAuto").checked = status.auto_enabled;
-        document.getElementById("directInterval").value = status.interval_hours;
+        const currentCompany = status.running && status.current_company
+          ? ` — currently at: ${status.current_company}`
+          : "";
         document.getElementById("enrichProgress").textContent =
-          `${status.companies_checked || 0} / ${status.companies_total || 0} companies checked`;
-        const autoLabel = status.auto_enabled ? ` | Auto every ${status.interval_hours}h` : "";
+          `Checked ${status.checked_total || 0} / ${status.total_companies || 0} — ${status.remaining || 0} remaining${currentCompany}`;
+        const nextLetter = status.next_letter || directNextLetter;
+        const letterCounts = status.letter_counts || directLetterCounts;
+        const activeLetter = status.active_letter;
+        const isCareerRun = status.running && ["career_discovery", "career_sync"].includes(status.operation);
+        directNextLetter = nextLetter;
+        directLetterCounts = letterCounts;
+        const autoOption = document.querySelector("#directLetterSelector option[value='auto']");
+        autoOption.textContent = `Auto — Next: ${directNextLetter}`;
+        updateDirectLetterLabels();
+        const selectedLetter = document.getElementById("directLetterSelector").value || "auto";
+        document.getElementById("directLetterStatus").textContent = isCareerRun
+          ? activeLetter === "all"
+            ? `Syncing verified boards (${status.companies_checked || 0} / ${status.active_letter_total || 0} companies)…`
+            : activeLetter
+              ? `Running letter ${activeLetter} (${status.companies_checked || 0} / ${status.active_letter_total || 0} companies)…`
+            : `Starting letter ${nextLetter}…`
+          : selectedLetter === "auto"
+            ? `Next letter: ${nextLetter} · ${letterCounts[nextLetter] || 0} companies`
+            : `Selected letter: ${selectedLetter} · ${letterCounts[selectedLetter] || 0} companies`;
+        const careerCounts = status.career_type_counts || {};
+        document.getElementById("careerTypeBreakdown").textContent =
+          `ats_api: ${careerCounts.ats_api || 0} · json_ld: ${careerCounts.json_ld || 0} · not_found: ${careerCounts.not_found || 0}`;
+        const syncSummary = ` | Synced: ${status.companies_synced || 0} · Failed: ${status.companies_failed || 0} · Skipped <24h: ${status.skipped_recent || 0} · Dead: ${status.skipped_dead || 0}`;
         if (!unifiedSyncRunning) document.getElementById("fetchJobsStatus").textContent = status.running
-          ? `${status.stage} | Domains: ${status.domains_found} | Pages: ${status.pages_found} | Jobs: ${status.jobs_saved}${autoLabel}`
+          ? `${status.stage} | Domains: ${status.domains_found} | Pages: ${status.pages_found} | Jobs: ${status.jobs_saved}${isCareerRun && status.operation === "career_sync" ? syncSummary : ""}`
           : status.error
-            ? `${status.stage}: ${status.error}${autoLabel}`
-            : `${status.stage} | Domains: ${status.domains_found} | Pages: ${status.pages_found} | Jobs: ${status.jobs_saved}${autoLabel}`;
-        document.getElementById("enrichBtn").disabled = status.running;
-        document.getElementById("enrichAllBtn").disabled = status.running;
+            ? `${status.stage}: ${status.error}${status.companies_synced || status.skipped_recent || status.skipped_dead ? syncSummary : ""}`
+            : `${status.stage} | Domains: ${status.domains_found} | Pages: ${status.pages_found} | Jobs: ${status.jobs_saved}${status.companies_synced || status.skipped_recent || status.skipped_dead ? syncSummary : ""}`;
+        document.getElementById("careerDiscoverBtn").disabled = status.running;
+        document.getElementById("careerSyncBtn").disabled = status.running;
+        document.getElementById("careerStopBtn").disabled =
+          !status.running || !["career_discovery", "career_sync"].includes(status.operation) || status.stop_requested;
         if (status.running) {
           directWasRunning = true;
           setTimeout(pollDirectStatus, 2000);
         } else {
           if (directWasRunning) {
             directWasRunning = false;
+            if (directRunUsesAutoCursor) {
+              document.getElementById("directLetterSelector").value = "auto";
+              directRunUsesAutoCursor = false;
+            }
+            await refreshDirectCursor();
             pollStatus();
           }
-          if (status.auto_enabled) setTimeout(pollDirectStatus, 30000);
         }
       } catch (error) {
         setFetchStatus(`Error: ${error.message}`);
-        document.getElementById("enrichBtn").disabled = false;
-        document.getElementById("enrichAllBtn").disabled = false;
+        document.getElementById("careerDiscoverBtn").disabled = false;
+        document.getElementById("careerSyncBtn").disabled = false;
+        document.getElementById("careerStopBtn").disabled = true;
       }
     }
 
@@ -1159,19 +1489,23 @@
       }
       atsBreakdown.replaceChildren(...badges);
       document.getElementById("statusText").classList.toggle("badge-running", s.running);
+      const companySyncSummary = s.operation === "live_job_sync"
+        ? ` · synced ${s.companies_synced || 0} · failed ${s.companies_failed || 0} · skipped <24h ${s.skipped_recent || 0} · dead ${s.skipped_dead || 0}`
+        : "";
       if (s.running) {
         document.getElementById("statusText").textContent =
-          `${s.stage} · ${s.tokens_found} found · ${s.verified_checked} checked`;
+          `${s.stage} · ${s.tokens_found} found · ${s.verified_checked} checked${companySyncSummary}`;
         setTimeout(() => pollStatus(refreshRemoteTypesOnComplete), 2000);
       } else {
         document.getElementById("statusText").textContent =
-          s.error ? `${s.stage}: ${s.error}` : `${s.stage} · ${s.active_companies} active`;
+          s.error ? `${s.stage}: ${s.error}${companySyncSummary}` : `${s.stage} · ${s.active_companies} active${companySyncSummary}`;
         if (refreshRemoteTypesOnComplete) refreshRemoteTypes();
         if (refreshCurrentTab) currentTab === "companies" ? loadCompanies() : loadJobs();
       }
     }
 
     function debounceLoadJobs() {
+      jobsPage = 1;
       clearTimeout(jobLoadDebounce);
       jobLoadDebounce = setTimeout(loadJobs, 300);
     }
@@ -1257,11 +1591,11 @@
       if (getMultiValues("jobRoleFilter") !== "all" && getMultiValues("jobRoleFilter") !== "target_all") chips.push({ label: `Role: ${getMultiLabel("jobRoleFilter")}`, reset: () => { setMultiSelection("jobRoleFilter", [], true); } });
       if (getMultiValues("jobExpFilter") !== "all") chips.push({ label: `Exp: ${getMultiLabel("jobExpFilter")}`, reset: () => { setMultiSelection("jobExpFilter", [], true); } });
       if (getMultiValues("jobAppliedFilter") !== "all") chips.push({ label: `Status: ${getMultiLabel("jobAppliedFilter")}`, reset: () => { setMultiSelection("jobAppliedFilter", [], true); } });
-      if (freshnessEl.value !== "all") chips.push({ label: `Freshness: ${freshnessEl.options[freshnessEl.selectedIndex].text}`, reset: () => { freshnessEl.value = "all"; loadJobs(); } });
+      if (freshnessEl.value !== "all") chips.push({ label: `Freshness: ${freshnessEl.options[freshnessEl.selectedIndex].text}`, reset: () => { freshnessEl.value = "all"; debounceLoadJobs(); } });
       if (getMultiValues("jobRemoteFilter") !== "all") chips.push({ label: `Remote: ${getMultiLabel("jobRemoteFilter")}`, reset: () => { setMultiSelection("jobRemoteFilter", [], true); } });
-      if (locEl.value.trim()) chips.push({ label: `Loc: ${locEl.value}`, reset: () => { locEl.value = ""; loadJobs(); } });
-      if (excludeEl.value.trim()) chips.push({ label: "Excluded regions", reset: () => { excludeEl.value = ""; localStorage.removeItem("jobExcludeLoc"); loadJobs(); } });
-      if (qEl.value.trim()) chips.push({ label: `Keyword: ${qEl.value}`, reset: () => { qEl.value = ""; loadJobs(); } });
+      if (locEl.value.trim()) chips.push({ label: `Loc: ${locEl.value}`, reset: () => { locEl.value = ""; debounceLoadJobs(); } });
+      if (excludeEl.value.trim()) chips.push({ label: "Excluded regions", reset: () => { excludeEl.value = ""; localStorage.removeItem("jobExcludeLoc"); debounceLoadJobs(); } });
+      if (qEl.value.trim()) chips.push({ label: `Keyword: ${qEl.value}`, reset: () => { qEl.value = ""; debounceLoadJobs(); } });
 
       const summaryEl = document.getElementById("jobFilterSummary");
       if (chips.length) {
@@ -1283,6 +1617,7 @@
       localStorage.removeItem("jobExcludeLoc");
       document.getElementById("jobQuery").value = "";
       document.getElementById("jobFreshnessFilter").value = "all";
+      jobsPage = 1;
       loadJobs();
     }
 
@@ -1312,13 +1647,24 @@
       });
     }
 
-    async function loadJobs() {
+    function changeJobsPage(offset) {
+      const nextPage = jobsPage + offset;
+      if (nextPage < 1) return;
+      loadJobs(nextPage);
+      document.getElementById("jobsBody").closest(".table-scroll")
+        .scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    async function loadJobs(page = jobsPage) {
       if (jobsController) jobsController.abort();
       const controller = new AbortController();
       jobsController = controller;
+      jobsPage = page;
       highlightActiveFilters();
       setTableLoading("jobsLoading", true);
       const params = new URLSearchParams({
+        limit: String(JOBS_PAGE_SIZE),
+        offset: String((jobsPage - 1) * JOBS_PAGE_SIZE),
         ats: getMultiValues("jobAtsFilter"),
         role: getMultiValues("jobRoleFilter"),
         exp: getMultiValues("jobExpFilter"),
@@ -1332,11 +1678,28 @@
       try {
         const response = await fetch(`/api/jobs?${params}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`Request failed (${response.status})`);
-        const rows = await response.json();
-        if (!Array.isArray(rows)) throw new Error("The server returned an invalid job list");
+        const result = await response.json();
+        if (!result || !Array.isArray(result.jobs) || !Number.isInteger(result.total) || result.total < 0) {
+          throw new Error("The server returned an invalid job list");
+        }
         if (controller.signal.aborted) return;
+        const pageRows = result.jobs;
+        const total = result.total;
+        const pageCount = Math.ceil(total / JOBS_PAGE_SIZE);
+        const lastPage = Math.max(1, pageCount);
+        if (jobsPage > lastPage) {
+          loadJobs(lastPage);
+          return;
+        }
+        document.getElementById("jobsPrev").disabled = jobsPage <= 1;
+        document.getElementById("jobsNext").disabled = jobsPage * JOBS_PAGE_SIZE >= total;
+        const firstResult = (jobsPage - 1) * JOBS_PAGE_SIZE + 1;
+        const lastResult = firstResult + pageRows.length - 1;
+        document.getElementById("jobsPageLabel").textContent = total === 0
+          ? "0 results"
+          : `Page ${jobsPage} of ${pageCount} · ${firstResult}–${lastResult} of ${total}`;
         const body = document.getElementById("jobsBody");
-        body.innerHTML = rows.length ? rows.map(j => {
+        body.innerHTML = pageRows.length ? pageRows.map(j => {
           const applied = j.applied_status === "applied";
           const age = relativeJobAge(j.first_seen_at);
           return `
@@ -1404,9 +1767,12 @@
       }
     }
 
+    initializeDirectLetterSelector();
     initializeMultiSelects();
     document.getElementById("jobExcludeLoc").value = localStorage.getItem("jobExcludeLoc") || "";
     refreshRemoteTypes();
+    refreshDirectCursor().catch(error => setFetchStatus(`Error: ${error.message}`));
+    pollAutoFetchStatus();
     pollDirectStatus();
     pollStatus(false);
   </script>

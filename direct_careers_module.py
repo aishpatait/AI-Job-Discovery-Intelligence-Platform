@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import html
 import ipaddress
+import inspect
 import json
 import logging
 import re
@@ -19,6 +20,16 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
 from freehire_module import _experience_fields
+
+try:
+    from ats_scrapers import find_company as _ats_scrapers_find_company
+except ImportError:
+    _ats_scrapers_find_company = None
+
+try:
+    from ats_scrapers import search as _ats_scrapers_search
+except ImportError:
+    _ats_scrapers_search = None
 
 try:
     from playwright.async_api import Error as PlaywrightError  # type: ignore[reportMissingImports]
@@ -37,6 +48,7 @@ WAYBACK_HEADERS = {
     "User-Agent": "ATS-Project-Fetcher/1.0 (+https://github.com/local/ats-project)",
 }
 DEFAULT_SOURCES = "yc,hn,dotai"
+LETTER_CYCLE = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["0-9"]
 CAREER_PATHS = ("/careers", "/jobs", "/join-us")
 CAREER_LINK_TERMS = ("career", "jobs", "hiring", "join-us")
 NON_JOB_PATHS = {
@@ -49,7 +61,12 @@ SUPPORTED_ATS_DOMAINS = (
     "workable.com", "recruitee.com", "keka.com", "zohorecruit.in",
     "kula.ai", "darwinbox.in", "darwinbox.com", "pinpointhq.com",
     "bamboohr.com", "breezy.hr", "teamtailor.com",
+    "myworkdayjobs.com", "successfactors.com", "successfactors.eu", "taleo.net",
 )
+ATS_API_PROVIDERS = {
+    "greenhouse", "ashby", "lever", "workable", "smartrecruiters",
+    "pinpoint", "breezy", "bamboohr", "teamtailor", "workday",
+}
 AGGREGATOR_DOMAINS = (
     "linkedin.com", "naukri.com", "indeed.com", "glassdoor.com",
     "freehire.me", "remoteok.com", "arbeitnow.com", "himalayas.app",
@@ -113,6 +130,45 @@ _JOB_METADATA_RE = re.compile(
     r"new\s+remote|mumbai|bengaluru|bangalore|hyderabad|north\s+america|paris|us)\b",
     re.I,
 )
+_LOCATION_PROSE_PREFIX_RE = re.compile(
+    r"^\s*(?:this\s+is|we\s+are|you\s+will|join|about)\b",
+    re.I,
+)
+_LOCATION_PLACE_NAMES = (
+    "New York City", "San Francisco", "Los Angeles", "San Diego",
+    "Mountain View", "Palo Alto", "Menlo Park", "Mexico City",
+    "Buenos Aires", "Sao Paulo", "Hong Kong", "New Delhi",
+    "Bengaluru", "Bangalore", "Hyderabad", "Gurugram", "Gurgaon",
+    "Singapore", "Tokyo", "London", "Paris", "Berlin", "Amsterdam",
+    "Dublin", "Toronto", "Vancouver", "Seattle", "Boston", "Chicago",
+    "Austin", "Denver", "Miami", "Mumbai", "Pune", "Chennai", "Delhi",
+    "Taipei", "Seoul", "Sydney", "Melbourne", "Zurich", "Stockholm",
+    "Oslo", "Copenhagen", "Warsaw", "Helsinki", "Tel Aviv", "Dubai",
+    "California", "Massachusetts", "Illinois", "Colorado", "Florida",
+    "Oregon", "Virginia", "Ontario", "Quebec", "Canada", "Japan",
+    "India", "Germany", "France", "Ireland", "Singapore", "Australia",
+    "United States", "United Kingdom", "New South Wales", "Remote",
+    "UK", "USA", "US",
+)
+_LOCATION_REGION_NAMES = (
+    "New York", "California", "Massachusetts", "Illinois", "Colorado",
+    "Florida", "Oregon", "Virginia", "Washington", "Texas", "Ontario",
+    "Quebec", "British Columbia", "New South Wales", "United States",
+    "United Kingdom", "Japan", "India", "Canada", "Germany", "France",
+    "Ireland", "Singapore", "Australia", "UK", "USA", "US",
+)
+_LOCATION_PLACE_PATTERN = "|".join(
+    re.escape(name) for name in sorted(_LOCATION_PLACE_NAMES, key=len, reverse=True)
+)
+_LOCATION_REGION_PATTERN = "|".join(
+    re.escape(name) for name in sorted(_LOCATION_REGION_NAMES, key=len, reverse=True)
+)
+_TRAILING_TITLE_LOCATION_RE = re.compile(
+    rf"^(?P<title>.+?)\s+(?P<place>{_LOCATION_PLACE_PATTERN})"
+    rf"(?:,\s*(?P<region>{_LOCATION_REGION_PATTERN}))?$",
+    re.I,
+)
+_KNOWN_LOCATION_RE = re.compile(rf"\b(?:{_LOCATION_PLACE_PATTERN})\b", re.I)
 _logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/direct", tags=["direct_careers"])
@@ -128,6 +184,15 @@ sync_state: dict[str, Any] = {
     "error": None,
     "companies_checked": 0,
     "companies_total": 0,
+    "companies_synced": 0,
+    "companies_failed": 0,
+    "skipped_recent": 0,
+    "skipped_dead": 0,
+    "current_company": "",
+    "operation": None,
+    "stop_requested": False,
+    "active_letter": "",
+    "active_letter_total": 0,
 }
 _auto_task: asyncio.Task | None = None
 
@@ -304,6 +369,19 @@ def _normalize_job_title(value: Any) -> str:
     return text
 
 
+def _split_trailing_title_location(title: str) -> tuple[str, str]:
+    match = _TRAILING_TITLE_LOCATION_RE.fullmatch(title.strip())
+    if not match:
+        return title, ""
+    cleaned_title = _normalize_job_title(match.group("title").rstrip(" ,-|("))
+    if not _valid_job_title(cleaned_title):
+        return title, ""
+    location = match.group("place")
+    if match.group("region"):
+        location = f"{location}, {match.group('region')}"
+    return cleaned_title, location
+
+
 def _valid_job_title(value: Any) -> bool:
     title = _normalize_job_title(value)
     if len(title) < 4 or len(title) > 90:
@@ -385,6 +463,16 @@ def _ats_board_descriptor(value: str) -> tuple[str, str, str] | None:
             return provider, slug, f"https://{host}"
     if host in {"jobs.smartrecruiters.com", "careers.smartrecruiters.com"} and parts:
         return "smartrecruiters", parts[0], f"https://{host}/{parts[0]}"
+    if _host_is_domain(host, "myworkdayjobs.com"):
+        tenant = host.split(".", 1)[0]
+        site = parts[0] if parts else "External"
+        return "workday", tenant, f"https://{host}/{quote(site, safe='-._~')}"
+    if _host_is_domain(host, "successfactors.com") or _host_is_domain(
+        host, "successfactors.eu"
+    ):
+        return "successfactors", host, f"https://{host}/{parsed.path.lstrip('/')}"
+    if _host_is_domain(host, "taleo.net"):
+        return "taleo", host, f"https://{host}/{parsed.path.lstrip('/')}"
     return None
 
 
@@ -683,7 +771,11 @@ def _strong_company_name_overlap(company_name: str, candidate_name: str) -> bool
     if not company_words or not candidate_words:
         return False
     shared = company_words & candidate_words
-    return bool(shared) and len(shared) / min(len(company_words), len(candidate_words)) >= 0.6
+    return (
+        bool(shared)
+        and len(shared) / len(company_words) >= 0.6
+        and len(shared) / len(candidate_words) >= 0.5
+    )
 
 
 def _page_title(page_text: str) -> str:
@@ -717,12 +809,79 @@ async def _company_domain_from_ats_board(
     return None
 
 
+_LOOKUP_NOT_PROVIDED = object()
+
+
+async def _find_company_with_ats_scrapers(name: str) -> Any:
+    if _ats_scrapers_find_company is None or not name.strip():
+        return None
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_ats_scrapers_find_company, name.strip()),
+            timeout=10.0,
+        )
+        if inspect.isawaitable(result):
+            result = await asyncio.wait_for(result, timeout=10.0)
+        return result
+    except Exception as exc:
+        _logger.warning("ats_scrapers.find_company failed for %s: %s", name, exc)
+        return None
+
+
+def _company_lookup_fields(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        return {"url": value}
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            fields = _company_lookup_fields(item)
+            if fields:
+                return fields
+    if hasattr(value, "__dict__"):
+        return vars(value)
+    return {}
+
+
+def _company_lookup_career_url(value: Any) -> str:
+    fields = _company_lookup_fields(value)
+    for key in ("career_url", "careers_url", "jobs_url", "career_page", "job_board"):
+        raw_url = str(fields.get(key) or "").strip()
+        if raw_url:
+            candidate = raw_url if raw_url.startswith(("http://", "https://")) else f"https://{raw_url}"
+            if _safe_url(candidate, allow_ats=True):
+                return candidate
+    return ""
+
+
+def _company_lookup_ats(value: Any) -> str:
+    fields = _company_lookup_fields(value)
+    raw_ats = next(
+        (
+            fields.get(key)
+            for key in ("detected_ats", "ats", "ats_name", "provider", "platform")
+            if fields.get(key)
+        ),
+        "",
+    )
+    return re.sub(r"[^a-z0-9_-]+", "", str(raw_ats).strip().lower())
+
+
 async def _resolve_company_domain(
     client: httpx.AsyncClient,
     name: str,
     token: str,
     board_url: str,
+    ats_scrapers_result: Any = _LOOKUP_NOT_PROVIDED,
 ) -> str | None:
+    if ats_scrapers_result is _LOOKUP_NOT_PROVIDED:
+        ats_scrapers_result = await _find_company_with_ats_scrapers(name or token)
+    lookup_fields = _company_lookup_fields(ats_scrapers_result)
+    for key in ("company_website", "website", "company_url", "domain", "url"):
+        domain = _company_domain_from_url(lookup_fields.get(key))
+        if domain:
+            return domain
+
     domain = _company_domain_from_url(board_url)
     if domain:
         return domain
@@ -759,8 +918,8 @@ async def _resolve_company_domain(
                     domain = _company_domain_from_url(suggestion.get("domain"))
                     if domain:
                         return domain
-        except (httpx.HTTPError, ValueError):
-            pass
+        except (httpx.HTTPError, ValueError) as exc:
+            _logger.debug("Clearbit company lookup failed for %s: %s", company_name, exc)
 
     fallback_name = name.strip()
     words = _company_words(fallback_name)
@@ -883,6 +1042,141 @@ async def _find_career_page_impl(
     return None
 
 
+def _career_page_classification(
+    career_url: str,
+    page_text: str,
+    ats_scrapers_result: Any = None,
+) -> tuple[str, str]:
+    parser = _PageParser()
+    parser.feed(page_text)
+    board_urls = [
+        career_url,
+        *parser.embedded_urls,
+        *(href for href, _ in parser.anchors),
+    ]
+    descriptors = [
+        descriptor
+        for raw_url in board_urls
+        if (descriptor := _ats_board_descriptor(urljoin(career_url, raw_url)))
+    ]
+    api_descriptor = next(
+        (descriptor for descriptor in descriptors if descriptor[0] in ATS_API_PROVIDERS),
+        None,
+    )
+    detected_ats = (
+        api_descriptor[0]
+        if api_descriptor
+        else descriptors[0][0]
+        if descriptors
+        else _company_lookup_ats(ats_scrapers_result)
+    )
+    if api_descriptor:
+        return "ats_api", detected_ats
+
+    has_job_postings = False
+    for script in parser.jsonld:
+        try:
+            has_job_postings = has_job_postings or any(
+                _jsonld_objects(json.loads(script))
+            )
+        except json.JSONDecodeError:
+            continue
+    if not has_job_postings:
+        for script in parser.next_data:
+            try:
+                if any(_next_data_job_objects(json.loads(script))):
+                    has_job_postings = True
+                    break
+            except json.JSONDecodeError:
+                continue
+    if has_job_postings:
+        return "json_ld", detected_ats
+
+    if (
+        bool(ats_scrapers_result)
+        and _ats_scrapers_search is not None
+        and detected_ats
+    ):
+        return "ats_scrapers", detected_ats
+    if parser.embedded_urls and not parser.anchors:
+        return "js_only", detected_ats
+    return "custom_html", detected_ats
+
+
+async def _discover_company_career_page(
+    client: httpx.AsyncClient,
+    company: sqlite3.Row,
+    *,
+    use_browser: bool = False,
+) -> dict[str, str]:
+    name = str(company["name"] or company["token"] or "")
+    lookup = await _find_company_with_ats_scrapers(name)
+    domain = await _resolve_company_domain(
+        client,
+        name,
+        str(company["token"] or ""),
+        str(company["board_url"] or ""),
+        lookup,
+    )
+    candidate_url = _company_lookup_career_url(lookup)
+    board_url = str(company["board_url"] or "")
+    if not candidate_url and _supported_ats_url(board_url):
+        candidate_url = board_url
+
+    found: tuple[str, str, bool] | None = None
+    if candidate_url:
+        page = await _fetch_page(
+            client,
+            candidate_url,
+            allow_ats=_supported_ats_url(candidate_url),
+            timeout=10.0,
+        )
+        if page:
+            found = (page[1], page[0].text, True)
+    if not found and domain:
+        found = await _find_career_page_impl(
+            client,
+            domain,
+            None,
+            homepage_fallback=True,
+        )
+    if found:
+        career_url, page_text, _ = found
+        career_type, detected_ats = _career_page_classification(
+            career_url,
+            page_text,
+            lookup,
+        )
+        if use_browser and career_type == "js_only":
+            rendered = await _render_page_with_playwright(career_url)
+            if rendered:
+                rendered_type, rendered_ats = _career_page_classification(
+                    career_url,
+                    rendered,
+                    lookup,
+                )
+                if rendered_type in {"ats_api", "ats_scrapers", "json_ld"}:
+                    career_type = rendered_type
+                    detected_ats = rendered_ats or detected_ats
+        return {
+            "career_url": career_url,
+            "career_type": career_type,
+            "detected_ats": detected_ats,
+        }
+
+    if lookup and _ats_scrapers_search is not None and _company_lookup_ats(lookup):
+        return {
+            "career_url": candidate_url,
+            "career_type": "ats_scrapers",
+            "detected_ats": _company_lookup_ats(lookup),
+        }
+    return {
+        "career_url": candidate_url,
+        "career_type": "not_found",
+        "detected_ats": _company_lookup_ats(lookup),
+    }
+
+
 async def _find_career_page(
     client: httpx.AsyncClient,
     domain: str,
@@ -911,9 +1205,9 @@ def _jsonld_objects(value: Any):
 def _location_text(value: Any) -> str:
     if isinstance(value, list):
         parts = [_location_text(item) for item in value]
-        return ", ".join(part for part in parts if part)
+        return _clean_location_candidate(", ".join(part for part in parts if part))
     if isinstance(value, str):
-        return value.strip()
+        return _clean_location_candidate(value)
     if not isinstance(value, dict):
         return ""
     address = value.get("address")
@@ -926,16 +1220,44 @@ def _location_text(value: Any) -> str:
             if item:
                 parts.append(str(item).strip())
         if parts:
-            return ", ".join(parts)
+            return _clean_location_candidate(", ".join(parts))
     name = value.get("name") or value.get("locationName") or value.get("displayName")
     if name:
-        return str(name).strip()
+        return _clean_location_candidate(str(name))
     parts = [
         str(value[key]).strip()
         for key in ("city", "locality", "region", "state", "country")
         if value.get(key)
     ]
-    return ", ".join(dict.fromkeys(parts))
+    return _clean_location_candidate(", ".join(dict.fromkeys(parts)))
+
+
+def _clean_location_candidate(value: str) -> str:
+    text = " ".join(value.split()).strip(" ,.-")
+    if (
+        not text
+        or text.casefold() in {"unknown", "n/a", "not specified", "not available"}
+        or _LOCATION_PROSE_PREFIX_RE.match(text)
+    ):
+        return ""
+    if (
+        len(text) > 70
+        and not re.search(r"\b(?:remote|telecommute|work from anywhere)\b", text, re.I)
+        and not _KNOWN_LOCATION_RE.search(text)
+    ):
+        return ""
+    return text
+
+
+def _normalize_title_location(title: Any, location: Any) -> tuple[str, str]:
+    title_input = html.unescape(re.sub(r"<[^>]*>", " ", str(title or "")))
+    title_input = " ".join(title_input.split())
+    location_text = _location_text(location)
+    if not location_text:
+        title_text, location_text = _split_trailing_title_location(title_input)
+        if location_text:
+            return title_text, location_text
+    return _normalize_job_title(title_input), location_text
 
 
 def _is_remote_value(value: Any) -> bool:
@@ -992,6 +1314,7 @@ def _direct_job(
     experience_min: Any = None,
     experience_max: Any = None,
 ) -> dict[str, Any]:
+    title, location = _normalize_title_location(title, location)
     digest = hashlib.sha256(f"{url}|{title}".encode("utf-8")).hexdigest()[:16]
     exp_min, exp_max, exp_label = _experience_fields({
         "title": title,
@@ -1018,6 +1341,7 @@ def _extract_direct_jobs(
     page_text: str,
     *,
     allow_ats_urls: bool = False,
+    include_anchors: bool = True,
 ) -> list[dict[str, Any]]:
     parser = _PageParser()
     parser.feed(page_text)
@@ -1036,7 +1360,7 @@ def _extract_direct_jobs(
         experience_max: Any = None,
         require_ai: bool = True,
     ) -> None:
-        title_text = _normalize_job_title(title)
+        title_text, location_text = _normalize_title_location(title, location)
         description_text = _page_visible_text(str(description or ""))
         if not _valid_job_title(title_text) or (
             require_ai and not _job_matches_ai(title_text, description_text, url)
@@ -1049,7 +1373,7 @@ def _extract_direct_jobs(
             domain,
             title_text,
             description_text,
-            location,
+            location_text,
             job_url,
             updated_at,
             experience=experience,
@@ -1133,12 +1457,13 @@ def _extract_direct_jobs(
                 ),
             )
 
-    for href, anchor_text in parser.anchors:
-        title = _normalize_job_title(anchor_text)
-        normalized = title.lower().strip(" .:-")
-        if not title or normalized in {"all jobs", "careers", "jobs", "view all jobs", "view careers"}:
-            continue
-        add_job(title, "", "Unknown", href, "", require_ai=True)
+    if include_anchors:
+        for href, anchor_text in parser.anchors:
+            title = _normalize_job_title(anchor_text)
+            normalized = title.lower().strip(" .:-")
+            if not title or normalized in {"all jobs", "careers", "jobs", "view all jobs", "view careers"}:
+                continue
+            add_job(title, "", "", href, "", require_ai=True)
     return jobs
 
 
@@ -1147,6 +1472,8 @@ async def _extract_embedded_ats_jobs(
     domain: str,
     career_url: str,
     page_text: str,
+    *,
+    include_unstructured: bool = True,
 ) -> list[dict[str, Any]]:
     parser = _PageParser()
     parser.feed(page_text)
@@ -1164,6 +1491,11 @@ async def _extract_embedded_ats_jobs(
             board_urls.append(descriptor)
     jobs = []
     for provider, slug, board_url in board_urls[:8]:
+        if provider == "workday":
+            jobs.extend(
+                await _extract_workday_api_jobs(client, domain, slug, board_url)
+            )
+            continue
         for feed_url in _ats_feed_urls(provider, slug, board_url):
             try:
                 response = await client.get(feed_url, timeout=10.0)
@@ -1172,38 +1504,39 @@ async def _extract_embedded_ats_jobs(
                 try:
                     payload = response.json()
                 except ValueError:
-                    jobs.extend(
-                        _extract_direct_jobs(
-                            domain,
-                            feed_url,
-                            response.text,
-                            allow_ats_urls=True,
+                    if include_unstructured:
+                        jobs.extend(
+                            _extract_direct_jobs(
+                                domain,
+                                feed_url,
+                                response.text,
+                                allow_ats_urls=True,
+                            )
                         )
-                    )
                     continue
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError):
                 continue
-            jobs.extend(
-                _extract_ats_payload_jobs(
-                    domain,
-                    provider,
-                    board_url,
-                    payload,
-                )
+            provider_jobs = _extract_ats_payload_jobs(
+                domain,
+                provider,
+                board_url,
+                payload,
             )
-            if jobs:
+            jobs.extend(provider_jobs)
+            if provider_jobs:
                 break
 
-        page = await _fetch_page(client, board_url, allow_ats=True, timeout=8.0)
-        if page:
-            jobs.extend(
-                _extract_direct_jobs(
-                    domain,
-                    page[1],
-                    page[0].text,
-                    allow_ats_urls=True,
+        if include_unstructured:
+            page = await _fetch_page(client, board_url, allow_ats=True, timeout=8.0)
+            if page:
+                jobs.extend(
+                    _extract_direct_jobs(
+                        domain,
+                        page[1],
+                        page[0].text,
+                        allow_ats_urls=True,
+                    )
                 )
-            )
     unique_jobs = []
     seen_jobs: set[str] = set()
     for job in jobs:
@@ -1235,6 +1568,49 @@ def _ats_feed_urls(provider: str, slug: str, board_url: str) -> tuple[str, ...]:
         ),
     }
     return feeds.get(provider, ())
+
+
+async def _extract_workday_api_jobs(
+    client: httpx.AsyncClient,
+    domain: str,
+    tenant: str,
+    board_url: str,
+) -> list[dict[str, Any]]:
+    parsed = urlparse(board_url)
+    host = parsed.hostname or ""
+    site = next((part for part in parsed.path.split("/") if part), "External")
+    endpoint = (
+        f"https://{host}/wday/cxs/{quote(tenant, safe='-._~')}/"
+        f"{quote(site, safe='-._~')}/jobs"
+    )
+    jobs = []
+    for offset in range(0, 1000, 100):
+        try:
+            response = await client.post(
+                endpoint,
+                json={
+                    "appliedFacets": {},
+                    "limit": 100,
+                    "offset": offset,
+                    "searchText": "",
+                },
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            break
+        page_jobs = _extract_ats_payload_jobs(
+            domain,
+            "workday",
+            board_url,
+            payload,
+        )
+        jobs.extend(page_jobs)
+        postings = payload.get("jobPostings") if isinstance(payload, dict) else None
+        if not isinstance(postings, list) or len(postings) < 100:
+            break
+    return jobs
 
 
 def _nested_job_records(value: Any):
@@ -1284,6 +1660,8 @@ def _ats_payload_job(
         or record.get("shortcode")
         or record.get("shortCode")
         or record.get("slug")
+        or record.get("jobPostingId")
+        or record.get("jobReqId")
         or ""
     )
     url = next(
@@ -1291,7 +1669,8 @@ def _ats_payload_job(
             record.get(key)
             for key in (
                 "absolute_url", "jobUrl", "job_url", "hostedUrl", "url",
-                "applyUrl", "apply_url", "url_path", "ref",
+                "applyUrl", "apply_url", "url_path", "externalPath",
+                "external_path", "ref",
             )
             if record.get(key)
         ),
@@ -1308,6 +1687,7 @@ def _ats_payload_job(
             "bamboohr": f"/careers/{identifier}",
             "teamtailor": f"/jobs/{identifier}",
             "smartrecruiters": f"/{identifier}",
+            "workday": f"/{identifier}",
         }
         url = urljoin(board_url, detail_paths.get(provider, f"/jobs/{identifier}"))
 
@@ -1315,12 +1695,15 @@ def _ats_payload_job(
         record.get("location")
         or record.get("locationName")
         or record.get("location_name")
+        or record.get("locationsText")
+        or record.get("locationText")
+        or record.get("primaryLocation")
         or record.get("locations")
         or record.get("jobLocation")
         or categories.get("location")
         or record.get("workplace")
     )
-    location = _location_text(location_value)
+    title, location = _normalize_title_location(title, location_value)
     workplace = " ".join(
         str(record.get(key) or "")
         for key in ("workplaceType", "locationType", "workplace_type", "remote")
@@ -1349,7 +1732,7 @@ def _ats_payload_job(
         or not _is_job_detail_url(job_url, allow_ats=True)
     ):
         return None
-    return _direct_job(
+    job = _direct_job(
         domain,
         _normalize_job_title(title),
         description,
@@ -1368,6 +1751,12 @@ def _ats_payload_job(
             else record.get("exp_max")
         ),
     )
+    descriptor = _ats_board_descriptor(board_url)
+    job["_source_ats"] = provider
+    job["_source_token"] = descriptor[1] if descriptor else ""
+    job["_source_job_id"] = str(identifier or "")
+    job["_source_board_url"] = board_url
+    return job
 
 
 def _extract_ats_payload_jobs(
@@ -1455,7 +1844,9 @@ def _infer_location(page_text: str) -> str:
         re.I,
     )
     if match:
-        location = " ".join(match.group(1).split()).strip(" ,.-")
+        location = _location_text(match.group(1))
+        if not location:
+            return "Remote" if remote else ""
         return f"{location} (Remote)" if remote else location
     return "Remote" if remote else ""
 
@@ -1475,7 +1866,10 @@ async def _extract_sitemap_jobs(
         found = _extract_direct_jobs(domain, page[1], page[0].text, allow_ats_urls=True)
         parser = _PageParser()
         parser.feed(page[0].text)
-        title = _normalize_job_title(parser.title_parts[0] if parser.title_parts else "")
+        title, location = _normalize_title_location(
+            parser.title_parts[0] if parser.title_parts else "",
+            _infer_location(page[0].text),
+        )
         description = _page_visible_text(page[0].text)
         if (
             _valid_job_title(title)
@@ -1487,7 +1881,7 @@ async def _extract_sitemap_jobs(
                     domain,
                     title,
                     description,
-                    _infer_location(page[0].text),
+                    location,
                     page[1],
                     "",
                 )
@@ -1664,11 +2058,24 @@ async def _render_page_with_playwright(url: str) -> str:
         return ""
 
 
-def _valid_direct_job(job: dict[str, Any]) -> bool:
-    return _valid_job_title(job.get("title")) and _is_job_detail_url(
-        job.get("absolute_url"),
-        allow_ats=True,
+def _quality_gate_job(job: dict[str, Any]) -> dict[str, Any] | None:
+    cleaned = dict(job)
+    title, location = _normalize_title_location(
+        cleaned.get("title"),
+        cleaned.get("location"),
     )
+    absolute_url = str(
+        cleaned.get("absolute_url") or cleaned.get("url") or ""
+    ).strip()
+    if not _valid_job_title(title) or not _is_job_detail_url(
+        absolute_url,
+        allow_ats=True,
+    ):
+        return None
+    cleaned["title"] = title
+    cleaned["location"] = _clean_location_candidate(location) or "Unknown"
+    cleaned["absolute_url"] = absolute_url
+    return cleaned
 
 
 def _init_database() -> None:
@@ -1682,7 +2089,14 @@ def _init_database() -> None:
                 board_url TEXT NOT NULL,
                 job_count INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
-                career_checked_at TEXT NOT NULL DEFAULT '',
+                career_url TEXT DEFAULT '',
+                career_type TEXT DEFAULT '',
+                detected_ats TEXT DEFAULT '',
+                career_checked_at TEXT DEFAULT '',
+                last_verified_at TEXT DEFAULT '',
+                last_job_sync_at TEXT DEFAULT '',
+                board_status TEXT DEFAULT 'active',
+                consecutive_failures INTEGER DEFAULT 0,
                 PRIMARY KEY (ats, token)
             );
             CREATE TABLE IF NOT EXISTS jobs (
@@ -1700,28 +2114,32 @@ def _init_database() -> None:
                 exp_label TEXT NOT NULL DEFAULT 'Unspecified',
                 first_seen_at TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS direct_sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
         columns = {row[1] for row in conn.execute("PRAGMA table_info(companies)")}
-        if "career_url" not in columns:
-            try:
-                conn.execute("ALTER TABLE companies ADD COLUMN career_url TEXT DEFAULT ''")
-            except sqlite3.OperationalError:
-                if "career_url" not in {
-                    row[1] for row in conn.execute("PRAGMA table_info(companies)")
-                }:
-                    raise
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(companies)")}
-        if "career_checked_at" not in columns:
-            try:
-                conn.execute(
-                    "ALTER TABLE companies ADD COLUMN career_checked_at TEXT NOT NULL DEFAULT ''"
-                )
-            except sqlite3.OperationalError:
-                if "career_checked_at" not in {
-                    row[1] for row in conn.execute("PRAGMA table_info(companies)")
-                }:
-                    raise
+        company_migrations = {
+            "career_url": "ALTER TABLE companies ADD COLUMN career_url TEXT DEFAULT ''",
+            "career_type": "ALTER TABLE companies ADD COLUMN career_type TEXT DEFAULT ''",
+            "detected_ats": "ALTER TABLE companies ADD COLUMN detected_ats TEXT DEFAULT ''",
+            "career_checked_at": "ALTER TABLE companies ADD COLUMN career_checked_at TEXT DEFAULT ''",
+            "last_verified_at": "ALTER TABLE companies ADD COLUMN last_verified_at TEXT DEFAULT ''",
+            "last_job_sync_at": "ALTER TABLE companies ADD COLUMN last_job_sync_at TEXT DEFAULT ''",
+            "board_status": "ALTER TABLE companies ADD COLUMN board_status TEXT DEFAULT 'active'",
+            "consecutive_failures": "ALTER TABLE companies ADD COLUMN consecutive_failures INTEGER DEFAULT 0",
+        }
+        for column, statement in company_migrations.items():
+            if column not in columns:
+                try:
+                    conn.execute(statement)
+                except sqlite3.OperationalError:
+                    if column not in {
+                        row[1] for row in conn.execute("PRAGMA table_info(companies)")
+                    }:
+                        raise
         columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         migrations = {
             "description": "ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT ''",
@@ -1734,6 +2152,123 @@ def _init_database() -> None:
         for column, statement in migrations.items():
             if column not in columns:
                 conn.execute(statement)
+        _seed_next_letter(conn)
+
+
+def _initial_letter(conn: sqlite3.Connection) -> str:
+    counts = {
+        str(letter): (int(checked or 0), int(unchecked or 0))
+        for letter, checked, unchecked in conn.execute(
+            """
+            SELECT
+                CASE
+                    WHEN UPPER(SUBSTR(TRIM(name), 1, 1)) BETWEEN 'A' AND 'Z'
+                    THEN UPPER(SUBSTR(TRIM(name), 1, 1))
+                    ELSE '0-9'
+                END,
+                SUM(CASE WHEN COALESCE(career_checked_at, '') <> '' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN COALESCE(career_checked_at, '') = '' THEN 1 ELSE 0 END)
+            FROM companies
+            GROUP BY 1
+            """
+        )
+    }
+
+    start_index = 1 if counts.get("A", (0, 0))[0] else 0
+    for offset in range(len(LETTER_CYCLE)):
+        letter = LETTER_CYCLE[(start_index + offset) % len(LETTER_CYCLE)]
+        if counts.get(letter, (0, 0))[1]:
+            return letter
+    return "A"
+
+
+def _seed_next_letter(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT value FROM direct_sync_state WHERE key = 'next_letter'"
+    ).fetchone()
+    if row and str(row[0]).strip().upper() in LETTER_CYCLE:
+        return str(row[0]).strip().upper()
+
+    letter = _initial_letter(conn)
+    conn.execute(
+        """
+        INSERT INTO direct_sync_state (key, value)
+        VALUES ('next_letter', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (letter,),
+    )
+    return letter
+
+
+def _get_next_letter(conn: sqlite3.Connection) -> str:
+    return _seed_next_letter(conn)
+
+
+def ensure_direct_cursor() -> str:
+    _init_database()
+    with sqlite3.connect(DB_PATH) as conn:
+        return _get_next_letter(conn)
+
+
+def _next_letter_after(current_letter: str) -> str:
+    current = current_letter.strip().upper()
+    if current not in LETTER_CYCLE:
+        raise ValueError(f"Invalid letter cursor: {current_letter}")
+    return LETTER_CYCLE[(LETTER_CYCLE.index(current) + 1) % len(LETTER_CYCLE)]
+
+
+def _advance_letter(conn: sqlite3.Connection, current_letter: str) -> str:
+    next_letter = _next_letter_after(current_letter)
+    conn.execute(
+        """
+        INSERT INTO direct_sync_state (key, value)
+        VALUES ('next_letter', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (next_letter,),
+    )
+    conn.commit()
+    return next_letter
+
+
+def _letter_sql_clause(letter: str) -> tuple[str, tuple[str, ...]]:
+    if letter not in LETTER_CYCLE:
+        raise ValueError(f"Invalid letter: {letter}")
+    if letter == "0-9":
+        return "UPPER(SUBSTR(TRIM(name), 1, 1)) NOT BETWEEN 'A' AND 'Z'", ()
+    return "UPPER(SUBSTR(TRIM(name), 1, 1)) = ?", (letter,)
+
+
+def _validated_letter(letter: str) -> str:
+    candidate = letter.strip().upper()
+    if candidate == "AUTO":
+        return "auto"
+    if candidate not in LETTER_CYCLE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"letter must be 'auto', A-Z, or '0-9'; received {letter!r}",
+        )
+    return candidate
+
+
+def _letter_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    counts = {letter: 0 for letter in LETTER_CYCLE}
+    for initial, count in conn.execute(
+        """
+        SELECT UPPER(SUBSTR(TRIM(name), 1, 1)), COUNT(*)
+        FROM companies
+        GROUP BY UPPER(SUBSTR(TRIM(name), 1, 1))
+        """
+    ):
+        letter = initial if initial in LETTER_CYCLE[:26] else "0-9"
+        counts[letter] += count
+    return counts
+
+
+def _active_letter(conn: sqlite3.Connection, requested: str) -> str:
+    validated = _validated_letter(requested)
+    return _get_next_letter(conn) if validated == "auto" else validated
 
 
 def cleanup_corrupt_direct_jobs(*, dry_run: bool = False) -> int:
@@ -1792,7 +2327,11 @@ def _save_company_and_jobs(
     jobs: list[dict[str, Any]],
 ) -> None:
     _init_database()
-    jobs = [job for job in jobs if _valid_direct_job(job)]
+    jobs = [
+        cleaned
+        for job in jobs
+        if (cleaned := _quality_gate_job(job)) is not None
+    ]
     now = datetime.now(timezone.utc).isoformat()
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -1867,6 +2406,9 @@ async def run_direct_sync(
     sync_state.update({
         "running": True,
         "stage": "discovering",
+        "operation": "direct_sync",
+        "stop_requested": False,
+        "current_company": "",
         "domains_found": 0,
         "pages_found": 0,
         "jobs_saved": 0,
@@ -1949,6 +2491,7 @@ async def run_direct_sync(
         sync_state["error"] = str(exc)
     finally:
         sync_state["running"] = False
+        sync_state["operation"] = None
         sync_state["last_run"] = datetime.now(timezone.utc).isoformat()
 
 
@@ -1965,9 +2508,9 @@ def _parse_multi(val: str) -> list[str]:
 
 def _existing_companies(
     source_ats: str,
-    limit: int,
+    limit: int | None,
     only_missing: bool,
-    only_unchecked: bool = True,
+    letter: str,
 ) -> list[sqlite3.Row]:
     clauses = []
     params: list[Any] = []
@@ -1976,48 +2519,458 @@ def _existing_companies(
         placeholders = ", ".join("?" for _ in selected_ats)
         clauses.append(f"LOWER(ats) IN ({placeholders})")
         params.extend(value.lower() for value in selected_ats)
+    letter_clause, letter_params = _letter_sql_clause(letter)
+    clauses.append(letter_clause)
+    params.extend(letter_params)
+    clauses.append(
+        """
+        (
+            COALESCE(career_checked_at, '') = ''
+            OR (
+                career_type IN ('not_found', 'js_only')
+                AND datetime(career_checked_at) <= datetime('now', '-30 days')
+            )
+        )
+        """
+    )
     if only_missing:
         clauses.append("COALESCE(career_url, '') = ''")
-    if only_unchecked:
-        clauses.append("COALESCE(career_checked_at, '') = ''")
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    order_by = (
+        "COALESCE(career_checked_at, '') ASC, LOWER(name) ASC, "
+        "LOWER(ats) ASC, LOWER(token) ASC"
+    )
+    limit_clause = " LIMIT ?" if limit is not None else ""
+    if limit is not None:
+        params.append(limit)
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         return conn.execute(
-            "SELECT ats, token, name, board_url FROM companies"
-            f"{where} ORDER BY name COLLATE NOCASE LIMIT ?",
-            [*params, limit],
+            "SELECT ats, token, name, board_url, career_url, career_type, detected_ats "
+            "FROM companies"
+            f"{where} ORDER BY {order_by}"
+            f"{limit_clause}",
+            params,
         ).fetchall()
 
 
-def _save_enrichment_result(
+def _company_check_progress() -> tuple[int, int, int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        total, checked = conn.execute(
+            """
+            SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN COALESCE(career_checked_at, '') <> '' THEN 1 ELSE 0 END), 0)
+            FROM companies
+            """
+        ).fetchone()
+    total = total or 0
+    checked = checked or 0
+    return checked, total, max(0, total - checked)
+
+
+def _career_type_counts() -> dict[str, int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return {
+            str(career_type): count
+            for career_type, count in conn.execute(
+                """
+                SELECT COALESCE(NULLIF(career_type, ''), 'unchecked'), COUNT(*)
+                FROM companies
+                GROUP BY COALESCE(NULLIF(career_type, ''), 'unchecked')
+                """
+            )
+        }
+
+
+def _verified_companies(
+    source_ats: str,
+    limit: int | None,
+    include_unstructured: bool,
+    include_js: bool = False,
+    letter: str = "A",
+    force: bool = False,
+) -> tuple[list[sqlite3.Row], int, int]:
+    clauses = ["COALESCE(career_checked_at, '') <> ''"]
+    params: list[Any] = []
+    selected_ats = _parse_multi(source_ats)
+    if selected_ats:
+        clauses.append(
+            "LOWER(ats) IN (" + ", ".join("?" for _ in selected_ats) + ")"
+        )
+        params.extend(value.lower() for value in selected_ats)
+    if letter != "all":
+        letter_clause, letter_params = _letter_sql_clause(letter)
+        clauses.append(letter_clause)
+        params.extend(letter_params)
+    career_types = ["ats_api", "ats_scrapers", "json_ld"]
+    if include_unstructured:
+        career_types.extend(("custom_html", "js_only"))
+    clauses.append(
+        "career_type IN (" + ", ".join("?" for _ in career_types) + ")"
+    )
+    params.extend(career_types)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT ats, token, name, board_url, career_url, career_type, detected_ats,
+                last_job_sync_at, board_status, consecutive_failures, last_verified_at,
+                CASE WHEN datetime(COALESCE(last_job_sync_at, '')) >=
+                    datetime('now', '-24 hours') THEN 1 ELSE 0 END AS synced_recent,
+                CASE WHEN (
+                    LOWER(COALESCE(board_status, 'active')) = 'dead_404'
+                    OR COALESCE(consecutive_failures, 0) >= 3
+                ) AND (
+                    COALESCE(last_verified_at, '') = ''
+                    OR datetime(last_verified_at) >= datetime('now', '-14 days')
+                ) THEN 1 ELSE 0 END AS dead_recent
+            FROM companies WHERE
+            """
+            + " AND ".join(clauses)
+            + " ORDER BY COALESCE(last_job_sync_at, '') ASC, LOWER(name) ASC, "
+              "LOWER(ats) ASC, LOWER(token) ASC",
+            params,
+        ).fetchall()
+
+    due: list[sqlite3.Row] = []
+    skipped_recent = 0
+    skipped_dead = 0
+    for row in rows:
+        if row["dead_recent"]:
+            skipped_dead += 1
+            continue
+        if row["synced_recent"] and not force:
+            skipped_recent += 1
+            continue
+        due.append(row)
+    if limit is not None:
+        due = due[:limit]
+    return due, skipped_recent, skipped_dead
+
+
+def _stamp_company_job_sync(company: sqlite3.Row, *, success: bool, has_jobs: bool) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        if success:
+            conn.execute(
+                """
+                UPDATE companies
+                SET last_job_sync_at = CURRENT_TIMESTAMP,
+                    last_verified_at = CURRENT_TIMESTAMP,
+                    board_status = ?,
+                    consecutive_failures = 0
+                WHERE ats = ? AND token = ?
+                """,
+                ("active" if has_jobs else "empty", company["ats"], company["token"]),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE companies
+                SET last_job_sync_at = CURRENT_TIMESTAMP,
+                    last_verified_at = CURRENT_TIMESTAMP,
+                    board_status = 'error',
+                    consecutive_failures = COALESCE(consecutive_failures, 0) + 1
+                WHERE ats = ? AND token = ?
+                """,
+                (company["ats"], company["token"]),
+            )
+
+
+def _save_discovery_batch(
+    results: list[tuple[sqlite3.Row, dict[str, str]]],
+) -> None:
+    if not results:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.executemany(
+            """
+            UPDATE companies
+            SET career_url = ?, career_type = ?, detected_ats = ?,
+                career_checked_at = CURRENT_TIMESTAMP
+            WHERE ats = ? AND token = ?
+            """,
+            [
+                (
+                    result["career_url"],
+                    result["career_type"],
+                    result["detected_ats"],
+                    company["ats"],
+                    company["token"],
+                )
+                for company, result in results
+            ],
+        )
+
+
+async def _extract_ats_scraper_jobs(company: sqlite3.Row) -> list[dict[str, Any]]:
+    if _ats_scrapers_search is None:
+        raise RuntimeError("ats-scrapers is not installed")
+    provider = str(company["detected_ats"] or "").strip().lower()
+    if not provider:
+        raise RuntimeError("ATS-scrapers discovery did not identify an ATS provider")
+
+    from extra_sources_module import _normalize_ats_scrapers, _records
+
+    raw_result = await asyncio.wait_for(
+        asyncio.to_thread(
+            _ats_scrapers_search,
+            query=str(company["name"] or ""),
+            ats=provider,
+            remote=None,
+            limit=250,
+        ),
+        timeout=35.0,
+    )
+    jobs = []
+    career_url = str(company["career_url"] or "")
+    descriptor = _ats_board_descriptor(career_url)
+    for raw in _records(raw_result):
+        normalized = _normalize_ats_scrapers(raw, provider)
+        company_name = str(normalized.get("company_name") or "")
+        if not _strong_company_name_overlap(str(company["name"] or ""), company_name):
+            continue
+        job = {
+            "id": normalized.get("id", ""),
+            "title": normalized.get("title", ""),
+            "location": normalized.get("location", ""),
+            "absolute_url": normalized.get("absolute_url", ""),
+            "updated_at": normalized.get("updated_at", ""),
+            "description": normalized.get("description", ""),
+            "exp_min": normalized.get("exp_min"),
+            "exp_max": normalized.get("exp_max"),
+            "exp_label": normalized.get("exp_label", "Unspecified"),
+            "_source_ats": str(normalized.get("ats") or provider).lower(),
+            "_source_token": str(
+                raw.get("company_slug")
+                or raw.get("company_id")
+                or (descriptor[1] if descriptor else "")
+                or company["token"]
+                or normalized.get("company_token")
+            ),
+            "_source_job_id": str(
+                raw.get("job_id")
+                or raw.get("external_id")
+                or raw.get("id")
+                or normalized.get("id")
+                or ""
+            ),
+            "_source_board_url": str(normalized.get("board_url") or ""),
+        }
+        cleaned = _quality_gate_job(job)
+        if cleaned and _job_matches_ai(
+            cleaned["title"], cleaned["description"], cleaned["absolute_url"]
+        ):
+            jobs.append(cleaned)
+    return jobs
+
+
+async def _fetch_verified_company_jobs(
+    client: httpx.AsyncClient,
     company: sqlite3.Row,
-    domain: str | None,
-    career_url: str,
+    *,
+    include_unstructured: bool,
+    use_browser: bool,
+) -> list[dict[str, Any]]:
+    career_url = str(company["career_url"] or "")
+    career_type = str(company["career_type"] or "")
+    detected_ats = str(company["detected_ats"] or "").lower()
+    domain = _company_domain_from_url(career_url) or str(company["token"] or "")
+    page = (
+        await _fetch_page(
+            client,
+            career_url,
+            allow_ats=_supported_ats_url(career_url),
+            timeout=10.0,
+        )
+        if career_url
+        else None
+    )
+    page_text = page[0].text if page else ""
+    final_url = page[1] if page else career_url
+    jobs: list[dict[str, Any]] = []
+
+    if career_type == "ats_scrapers":
+        jobs.extend(await _extract_ats_scraper_jobs(company))
+    elif career_type == "ats_api":
+        jobs.extend(
+            await _extract_embedded_ats_jobs(
+                client,
+                domain,
+                final_url,
+                page_text,
+                include_unstructured=False,
+            )
+        )
+        if detected_ats:
+            jobs = [
+                job for job in jobs
+                if not job.get("_source_ats")
+                or str(job["_source_ats"]).lower() == detected_ats
+            ]
+    elif career_type == "json_ld" and page:
+        jobs.extend(
+            _extract_direct_jobs(
+                domain,
+                final_url,
+                page_text,
+                allow_ats_urls=True,
+                include_anchors=False,
+            )
+        )
+    elif career_type == "js_only" and use_browser and page:
+        rendered = await _render_page_with_playwright(final_url)
+        if rendered:
+            jobs.extend(
+                _extract_direct_jobs(
+                    domain,
+                    final_url,
+                    rendered,
+                    allow_ats_urls=True,
+                    include_anchors=False,
+                )
+            )
+
+    verified_domain = _company_domain_from_url(career_url)
+    if not jobs and verified_domain:
+        jobs.extend(await _extract_sitemap_jobs(client, verified_domain))
+
+    if include_unstructured and career_url:
+        jobs.extend(
+            await _extract_career_page_jobs(
+                client,
+                domain,
+                final_url or career_url,
+                page_text,
+                use_browser=use_browser,
+            )
+        )
+
+    unique_jobs: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        key = str(job.get("absolute_url") or job.get("id") or "")
+        if key:
+            unique_jobs.setdefault(key, job)
+    selected = list(unique_jobs.values())
+    return await _enrich_job_details(client, domain, selected) if selected else []
+
+
+def _save_structured_jobs(
+    company: sqlite3.Row,
     jobs: list[dict[str, Any]],
 ) -> int:
     now = datetime.now(timezone.utc).isoformat()
-    inserted = 0
-    jobs = [job for job in jobs if _valid_direct_job(job)]
+    saved = 0
+    touched_companies: set[tuple[str, str, str, str]] = set()
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            UPDATE companies
-            SET career_url = CASE WHEN ? <> '' THEN ? ELSE career_url END,
-                career_checked_at = ?
-            WHERE ats = ? AND token = ?
-            """,
-            (career_url, career_url, now, company["ats"], company["token"]),
-        )
-        for job in jobs if domain else []:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
+        for raw_job in jobs:
+            job = _quality_gate_job(raw_job)
+            if not job:
+                continue
+            ats = re.sub(
+                r"[^a-z0-9_-]+",
+                "_",
+                str(job.get("_source_ats") or "direct").strip().lower(),
+            ).strip("_") or "direct"
+            source_token = str(
+                job.get("_source_token")
+                or (company["token"] if ats != "direct" else "")
+            ).strip()
+            career_url = str(company["career_url"] or "")
+            board_url = str(job.get("_source_board_url") or career_url)
+            direct_domain = _company_domain_from_url(career_url) or str(
+                company["token"] or ""
+            )
+            token = source_token or direct_domain
+            if not token:
+                continue
+
+            absolute_url = job["absolute_url"]
+            source_job_id = str(job.get("_source_job_id") or "")
+            if ats == "direct":
+                job_id = str(job.get("id") or "")
+                token = direct_domain or token
+            else:
+                if not source_job_id:
+                    source_job_id = hashlib.sha256(
+                        absolute_url.encode("utf-8")
+                    ).hexdigest()[:20]
+                job_id = f"{ats}_{token}_{source_job_id}"
+
+            same_ats_url = conn.execute(
+                "SELECT id FROM jobs WHERE ats = ? AND company_token = ? AND absolute_url = ? LIMIT 1",
+                (ats, token, absolute_url),
+            ).fetchone()
+            if same_ats_url:
+                job_id = same_ats_url[0]
+
+            direct_duplicate = None
+            if ats != "direct":
+                direct_duplicate = conn.execute(
+                    "SELECT id, applied_status, first_seen_at FROM jobs "
+                    "WHERE LOWER(ats) = 'direct' AND absolute_url = ? LIMIT 1",
+                    (absolute_url,),
+                ).fetchone()
+            target = conn.execute(
+                "SELECT id, first_seen_at FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+
+            if direct_duplicate and direct_duplicate["id"] != job_id:
+                if target:
+                    if (
+                        not target["first_seen_at"]
+                        and direct_duplicate["first_seen_at"]
+                    ):
+                        conn.execute(
+                            "UPDATE jobs SET first_seen_at = ? "
+                            "WHERE id = ? AND COALESCE(first_seen_at, '') = ''",
+                            (direct_duplicate["first_seen_at"], target["id"]),
+                        )
+                    if direct_duplicate["applied_status"] == "applied":
+                        conn.execute(
+                            """
+                            UPDATE jobs SET applied_status = 'applied'
+                            WHERE id = ?
+                                AND COALESCE(applied_status, 'not_applied') != 'applied'
+                            """,
+                            (target["id"],),
+                        )
+                    conn.execute(
+                        "DELETE FROM jobs WHERE id = ? AND LOWER(ats) = 'direct'",
+                        (direct_duplicate["id"],),
+                    )
+                else:
+                    cursor = conn.execute(
+                        """
+                        UPDATE jobs SET
+                            id = ?, ats = ?, company_token = ?, company_name = ?,
+                            title = ?, location = ?, absolute_url = ?, updated_at = ?,
+                            description = ?, exp_min = ?, exp_max = ?, exp_label = ?
+                        WHERE id = ? AND LOWER(ats) = 'direct'
+                        """,
+                        (
+                            job_id, ats, token, company["name"], job["title"],
+                            job["location"], absolute_url, job.get("updated_at") or None,
+                            job.get("description", ""), job.get("exp_min"),
+                            job.get("exp_max"), job.get("exp_label", "Unspecified"),
+                            direct_duplicate["id"],
+                        ),
+                    )
+                    if cursor.rowcount:
+                        saved += 1
+                        touched_companies.add((ats, token, career_url, board_url))
+                        continue
+
             cursor = conn.execute(
                 """
                 INSERT INTO jobs (
                     id, ats, company_token, company_name, title, location,
-                    absolute_url, updated_at, description, exp_min, exp_max, exp_label,
-                    first_seen_at
+                    absolute_url, updated_at, description, exp_min, exp_max,
+                    exp_label, applied_status, first_seen_at
                 )
-                VALUES (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_applied', datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     company_token = excluded.company_token,
                     company_name = excluded.company_name,
@@ -2028,143 +2981,161 @@ def _save_enrichment_result(
                     description = excluded.description,
                     exp_min = excluded.exp_min,
                     exp_max = excluded.exp_max,
-                    exp_label = excluded.exp_label,
-                    first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at)
-                WHERE jobs.ats = 'direct'
+                    exp_label = excluded.exp_label
+                WHERE jobs.ats = excluded.ats
                 """,
                 (
-                    job["id"], domain, company["name"], job["title"], job["location"],
-                    job["absolute_url"], job["updated_at"] or None, job["description"],
-                    job["exp_min"], job["exp_max"], job["exp_label"],
+                    job_id, ats, token, company["name"], job["title"],
+                    job["location"], absolute_url, job.get("updated_at") or None,
+                    job.get("description", ""), job.get("exp_min"),
+                    job.get("exp_max"), job.get("exp_label", "Unspecified"),
                 ),
             )
-            inserted += cursor.rowcount
+            saved += cursor.rowcount
+            touched_companies.add((ats, token, career_url, board_url))
 
-        if inserted and domain:
+        for ats, token, career_url, board_url in touched_companies:
             conn.execute(
                 """
                 INSERT INTO companies (
-                    ats, token, name, board_url, job_count, updated_at, career_url,
-                    career_checked_at
+                    ats, token, name, board_url, job_count, updated_at,
+                    career_url, career_type, detected_ats, career_checked_at
                 )
-                VALUES ('direct', ?, ?, ?, 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 ON CONFLICT(ats, token) DO UPDATE SET
-                    name = excluded.name,
-                    board_url = excluded.board_url,
-                    updated_at = excluded.updated_at,
-                    career_url = excluded.career_url,
-                    career_checked_at = excluded.career_checked_at
+                    job_count = (
+                        SELECT COUNT(*) FROM jobs
+                        WHERE ats = ? AND company_token = ?
+                    ),
+                    updated_at = excluded.updated_at
                 """,
-                (domain, company["name"], career_url or domain, now, career_url, now),
+                (
+                    ats, token, company["name"], board_url or career_url, now,
+                    career_url, company["career_type"], company["detected_ats"],
+                    company["career_checked_at"], ats, token,
+                ),
             )
-            conn.execute(
-                """
-                UPDATE companies
-                SET job_count = (
-                    SELECT COUNT(*) FROM jobs WHERE ats = 'direct' AND company_token = ?
-                )
-                WHERE ats = 'direct' AND token = ?
-                """,
-                (domain, domain),
-            )
-    return inserted
+    return saved
 
 
-async def _run_db_enrichment(
+async def _run_career_discovery(
     source_ats: str,
     limit: int,
-    only_missing: bool,
-    scrape_jobs: bool,
-    only_unchecked: bool = True,
-    use_browser: bool = False,
+    use_browser: bool,
+    letter: str,
+    only_missing: bool = False,
 ) -> None:
     if sync_state["running"] and sync_state["stage"] != "queued":
         return
     sync_state.update({
         "running": True,
-        "stage": "loading companies",
+        "stage": "discovering career pages",
+        "operation": "career_discovery",
+        "current_company": "",
         "domains_found": 0,
         "pages_found": 0,
         "jobs_saved": 0,
         "error": None,
         "companies_checked": 0,
+        "companies_synced": 0,
+        "companies_failed": 0,
+        "skipped_recent": 0,
+        "skipped_dead": 0,
+        "active_letter": "",
+        "active_letter_total": 0,
     })
-    errors = []
+    errors: list[str] = []
+    semaphore = asyncio.Semaphore(8)
+    active_letter: str | None = None
+    processed_count = 0
+    matched_count = 0
     try:
         _init_database()
-        removed_jobs = cleanup_corrupt_direct_jobs()
-        if removed_jobs:
-            _logger.info("Removed %d invalid DIRECT jobs from the database", removed_jobs)
-        companies = _existing_companies(source_ats, limit, only_missing, only_unchecked)
         with sqlite3.connect(DB_PATH) as conn:
-            total, checked = conn.execute(
-                """
-                SELECT COUNT(*),
-                    SUM(CASE WHEN COALESCE(career_checked_at, '') <> '' THEN 1 ELSE 0 END)
-                FROM companies
-                """
-            ).fetchone()
-        sync_state["companies_total"] = total or 0
-        sync_state["companies_checked"] = checked or 0
-        sync_state["stage"] = "resolving domains and career pages"
-        semaphore = asyncio.Semaphore(8)
+            active_letter = _active_letter(conn, letter)
+        sync_state["active_letter"] = active_letter
         async with httpx.AsyncClient(
             headers={"Accept": "application/json,text/html", "User-Agent": "DirectCareerFinder/1.0"},
             follow_redirects=True,
-            timeout=25.0,
+            timeout=12.0,
         ) as client:
-            async def enrich_company(
-                company: sqlite3.Row,
-            ) -> None:
-                async with semaphore:
-                    domain = await _resolve_company_domain(
-                        client,
-                        str(company["name"] or ""),
-                        str(company["token"] or ""),
-                        str(company["board_url"] or ""),
-                    )
-                    if not domain:
-                        _save_enrichment_result(company, None, "", [])
-                        sync_state["companies_checked"] += 1
-                        return
-                    result = await _find_career_page_impl(
-                        client,
-                        domain,
-                        None,
-                        homepage_fallback=True,
-                    )
-                    if not result:
-                        career_url, jobs = "", []
-                    else:
-                        career_url, page_text, is_career_page = result
-                        sync_state["pages_found"] += 1
-                        jobs = (
-                            await _extract_career_page_jobs(
-                                client,
-                                domain,
-                                career_url,
-                                page_text,
-                                use_browser=use_browser,
-                            )
-                            if scrape_jobs and is_career_page
-                            else []
-                        )
-                    saved = _save_enrichment_result(company, domain, career_url, jobs)
-                    sync_state["companies_checked"] += 1
-                    sync_state["domains_found"] += 1
-                    sync_state["jobs_saved"] += saved
-
-            results = await asyncio.gather(
-                *(enrich_company(company) for company in companies),
-                return_exceptions=True,
+            companies = _existing_companies(
+                source_ats,
+                limit or None,
+                only_missing,
+                active_letter,
             )
-        sync_state["stage"] = "saving career pages and jobs"
-        for result in results:
-            if isinstance(result, BaseException):
-                if not isinstance(result, asyncio.CancelledError):
-                    errors.append(str(result))
-        sync_state["stage"] = "complete_with_errors" if errors else "complete"
-        sync_state["error"] = "; ".join(errors) if errors else None
+            matched_count = len(companies)
+            sync_state["active_letter_total"] = len(companies)
+            next_letter_label = (
+                _next_letter_after(active_letter)
+                if active_letter != "all"
+                else ensure_direct_cursor()
+            )
+            _logger.info(
+                "[DIRECT] Letter=%s | matched=%d | next_letter_after=%s",
+                active_letter,
+                matched_count,
+                next_letter_label,
+            )
+            for offset in range(0, len(companies), 25):
+                if sync_state["stop_requested"]:
+                    break
+                batch = companies[offset : offset + 25]
+
+                async def inspect_company(
+                    company: sqlite3.Row,
+                ) -> tuple[sqlite3.Row, dict[str, str]]:
+                    try:
+                        async with semaphore:
+                            sync_state["current_company"] = str(
+                                company["name"] or company["token"]
+                            )
+                            result = await asyncio.wait_for(
+                                _discover_company_career_page(
+                                    client,
+                                    company,
+                                    use_browser=use_browser,
+                                ),
+                                timeout=55.0,
+                            )
+                            return company, result
+                    except Exception as exc:
+                        errors.append(f"{company['name']}: {exc}")
+                        _logger.warning(
+                            "Career discovery failed for %s: %s",
+                            company["name"],
+                            exc,
+                        )
+                        return company, {
+                            "career_url": "",
+                            "career_type": "not_found",
+                            "detected_ats": "",
+                        }
+
+                sync_state["stage"] = (
+                    f"Discovering letter {active_letter} "
+                    f"({offset + 1}–{offset + len(batch)} / {len(companies)})"
+                )
+                results = await asyncio.gather(
+                    *(inspect_company(company) for company in batch)
+                )
+                _save_discovery_batch(results)
+                processed_count += len(results)
+                sync_state["companies_checked"] += len(results)
+                sync_state["pages_found"] += sum(
+                    bool(result["career_url"]) for _, result in results
+                )
+                sync_state["domains_found"] += sum(
+                    result["career_type"] != "not_found" for _, result in results
+                )
+
+        sync_state["stage"] = (
+            "stopped"
+            if sync_state["stop_requested"]
+            else "complete_with_errors" if errors else "complete"
+        )
+        sync_state["error"] = "; ".join(errors[:20]) if errors else None
     except asyncio.CancelledError:
         sync_state["stage"] = "cancelled"
         raise
@@ -2172,15 +3143,222 @@ async def _run_db_enrichment(
         sync_state["stage"] = "failed"
         sync_state["error"] = str(exc)
     finally:
+        next_letter_after = active_letter or "A"
+        if active_letter:
+            try:
+                with sqlite3.connect(DB_PATH) as conn:
+                    if not sync_state["stop_requested"]:
+                        next_letter_after = _advance_letter(conn, active_letter)
+                    else:
+                        next_letter_after = _get_next_letter(conn)
+            except sqlite3.Error as exc:
+                cursor_error = f"Unable to persist Direct Careers cursor: {exc}"
+                _logger.exception(cursor_error)
+                sync_state["stage"] = "failed"
+                sync_state["error"] = (
+                    f"{sync_state['error']}; {cursor_error}"
+                    if sync_state["error"]
+                    else cursor_error
+                )
+        if active_letter:
+            _logger.info(
+                "[DIRECT] Letter=%s | matched=%d | next_letter_after=%s",
+                active_letter,
+                matched_count,
+                next_letter_after,
+            )
         sync_state["running"] = False
+        sync_state["operation"] = None
+        sync_state["stop_requested"] = False
+        sync_state["last_run"] = datetime.now(timezone.utc).isoformat()
+
+
+async def _run_structured_sync(
+    source_ats: str,
+    limit: int,
+    include_unstructured: bool,
+    use_browser: bool,
+    letter: str,
+    force: bool = False,
+) -> None:
+    if sync_state["running"] and sync_state["stage"] != "queued":
+        return
+    sync_state.update({
+        "running": True,
+        "stage": "loading verified career pages",
+        "operation": "career_sync",
+        "current_company": "",
+        "domains_found": 0,
+        "pages_found": 0,
+        "jobs_saved": 0,
+        "error": None,
+        "companies_checked": 0,
+        "companies_synced": 0,
+        "companies_failed": 0,
+        "skipped_recent": 0,
+        "skipped_dead": 0,
+        "active_letter": "",
+        "active_letter_total": 0,
+    })
+    errors: list[str] = []
+    semaphore = asyncio.Semaphore(8)
+    active_letter: str | None = None
+    processed_count = 0
+    matched_count = 0
+    try:
+        _init_database()
+        with sqlite3.connect(DB_PATH) as conn:
+            active_letter = "all" if letter == "all" else _active_letter(conn, letter)
+        sync_state["active_letter"] = active_letter
+        async with httpx.AsyncClient(
+            headers={"Accept": "application/json,text/html", "User-Agent": "DirectCareerFinder/1.0"},
+            follow_redirects=True,
+            timeout=12.0,
+        ) as client:
+            companies, skipped_recent, skipped_dead = _verified_companies(
+                source_ats,
+                limit or None,
+                include_unstructured,
+                use_browser,
+                active_letter,
+                force,
+            )
+            sync_state["skipped_recent"] = skipped_recent
+            sync_state["skipped_dead"] = skipped_dead
+            matched_count = len(companies)
+            sync_state["active_letter_total"] = len(companies)
+            next_letter_label = (
+                _next_letter_after(active_letter)
+                if active_letter != "all"
+                else ensure_direct_cursor()
+            )
+            _logger.info(
+                "[DIRECT] Letter=%s | matched=%d | next_letter_after=%s",
+                active_letter,
+                matched_count,
+                next_letter_label,
+            )
+            for offset in range(0, len(companies), 25):
+                if sync_state["stop_requested"]:
+                    break
+                batch = companies[offset : offset + 25]
+
+                async def sync_company(
+                    company: sqlite3.Row,
+                ) -> tuple[sqlite3.Row, list[dict[str, Any]], bool]:
+                    try:
+                        async with semaphore:
+                            sync_state["current_company"] = str(
+                                company["name"] or company["token"]
+                            )
+                            jobs = await asyncio.wait_for(
+                                _fetch_verified_company_jobs(
+                                    client,
+                                    company,
+                                    include_unstructured=include_unstructured,
+                                    use_browser=use_browser,
+                                ),
+                                timeout=60.0,
+                            )
+                            return company, jobs, True
+                    except Exception as exc:
+                        errors.append(f"{company['name']}: {exc}")
+                        _logger.warning(
+                            "Structured career sync failed for %s: %s",
+                            company["name"],
+                            exc,
+                        )
+                        return company, [], False
+
+                sync_state["stage"] = (
+                    f"Syncing letter {active_letter} "
+                    f"({offset + 1}–{offset + len(batch)} / {len(companies)})"
+                )
+                results = await asyncio.gather(
+                    *(sync_company(company) for company in batch)
+                )
+                processed_count += len(results)
+                for company, jobs, success in results:
+                    try:
+                        if success:
+                            sync_state["jobs_saved"] += _save_structured_jobs(company, jobs)
+                    except Exception as exc:
+                        errors.append(f"{company['name']}: {exc}")
+                        success = False
+                    _stamp_company_job_sync(
+                        company,
+                        success=success,
+                        has_jobs=bool(jobs),
+                    )
+                    if success:
+                        sync_state["companies_synced"] += 1
+                    else:
+                        sync_state["companies_failed"] += 1
+                sync_state["companies_checked"] += len(results)
+                sync_state["pages_found"] += sum(
+                    bool(company["career_url"]) for company, _, _ in results
+                )
+                sync_state["domains_found"] += len(results)
+
+        sync_state["stage"] = (
+            "stopped"
+            if sync_state["stop_requested"]
+            else "complete_with_errors" if errors else "complete"
+        )
+        sync_state["error"] = "; ".join(errors[:20]) if errors else None
+    except asyncio.CancelledError:
+        sync_state["stage"] = "cancelled"
+        raise
+    except Exception as exc:
+        sync_state["stage"] = "failed"
+        sync_state["error"] = str(exc)
+    finally:
+        next_letter_after = active_letter or "A"
+        if active_letter and letter == "auto":
+            try:
+                with sqlite3.connect(DB_PATH) as conn:
+                    if processed_count and not sync_state["stop_requested"]:
+                        next_letter_after = _advance_letter(conn, active_letter)
+                    else:
+                        next_letter_after = _get_next_letter(conn)
+            except sqlite3.Error as exc:
+                cursor_error = f"Unable to persist Direct Careers cursor: {exc}"
+                _logger.exception(cursor_error)
+                sync_state["stage"] = "failed"
+                sync_state["error"] = (
+                    f"{sync_state['error']}; {cursor_error}"
+                    if sync_state["error"]
+                    else cursor_error
+                )
+        elif active_letter:
+            try:
+                with sqlite3.connect(DB_PATH) as conn:
+                    next_letter_after = _get_next_letter(conn)
+            except sqlite3.Error as exc:
+                cursor_error = f"Unable to read Direct Careers cursor: {exc}"
+                _logger.exception(cursor_error)
+                sync_state["stage"] = "failed"
+                sync_state["error"] = (
+                    f"{sync_state['error']}; {cursor_error}"
+                    if sync_state["error"]
+                    else cursor_error
+                )
+        if active_letter:
+            _logger.info(
+                "[DIRECT] Letter=%s | matched=%d | next_letter_after=%s",
+                active_letter,
+                matched_count,
+                next_letter_after,
+            )
+        sync_state["running"] = False
+        sync_state["operation"] = None
+        sync_state["stop_requested"] = False
         sync_state["last_run"] = datetime.now(timezone.utc).isoformat()
 
 
 async def _auto_discovery_loop() -> None:
-    while sync_state["auto_enabled"]:
-        if not sync_state["running"]:
-            await run_direct_sync(DEFAULT_SOURCES, 150, True)
-        await asyncio.sleep(sync_state["interval_hours"] * 3600)
+    sync_state["auto_enabled"] = False
+    sync_state["stage"] = "career discovery is manual only"
 
 
 async def _stop_auto_task() -> None:
@@ -2195,79 +3373,198 @@ async def _stop_auto_task() -> None:
             pass
 
 
-@router.post("/sync")
-async def start_direct_sync(
+def _queue_background_operation(
     background_tasks: BackgroundTasks,
-    sources: str = Query(DEFAULT_SOURCES),
-    limit: int = Query(150, ge=20, le=5000),
-    skip_existing: bool = Query(True),
-    use_browser: bool = Query(False),
+    operation: str,
+    task: Any,
+    *args: Any,
 ) -> dict[str, Any]:
-    selected = {source.strip().lower() for source in sources.split(",") if source.strip()}
-    if not selected or selected - {"yc", "hn", "dotai"}:
-        raise HTTPException(status_code=422, detail="sources must contain yc, hn, and/or dotai")
     if sync_state["running"]:
         return {"status": "already_running", "state": dict(sync_state)}
     sync_state.update({
         "running": True,
         "stage": "queued",
+        "operation": operation,
+        "stop_requested": False,
+        "current_company": "",
         "domains_found": 0,
         "pages_found": 0,
         "jobs_saved": 0,
         "error": None,
+        "active_letter": "",
+        "active_letter_total": 0,
     })
-    background_tasks.add_task(run_direct_sync, sources, limit, skip_existing, use_browser)
+    background_tasks.add_task(task, *args)
     return {"status": "started"}
+
+
+@router.post("/discover")
+async def start_career_discovery(
+    background_tasks: BackgroundTasks,
+    source_ats: str = Query("all"),
+    limit: int = Query(500, ge=0, le=5000),
+    use_browser: bool = Query(False),
+    letter: str = Query("auto"),
+) -> dict[str, Any]:
+    selected_letter = _validated_letter(letter)
+    return _queue_background_operation(
+        background_tasks,
+        "career_discovery",
+        _run_career_discovery,
+        source_ats.strip() or "all",
+        limit,
+        use_browser,
+        selected_letter,
+    )
+
+
+@router.post("/sync")
+async def start_direct_sync(
+    background_tasks: BackgroundTasks,
+    sources: str = Query(DEFAULT_SOURCES),
+    limit: int | None = Query(None, ge=0, le=5000),
+    skip_existing: bool = Query(True),
+    use_browser: bool = Query(False),
+    mode: str = Query("source_sync", pattern="^(source_sync|verified)$"),
+    source_ats: str = Query("all"),
+    include_unstructured: bool = Query(False),
+    letter: str = Query("auto"),
+    force: bool = Query(False),
+) -> dict[str, Any]:
+    if mode == "verified":
+        selected_letter = "all" if letter.strip().lower() == "all" else _validated_letter(letter)
+        return _queue_background_operation(
+            background_tasks,
+            "career_sync",
+            _run_structured_sync,
+            source_ats.strip() or "all",
+            limit if limit is not None else 500,
+            include_unstructured,
+            use_browser,
+            selected_letter,
+            force,
+        )
+    limit = limit if limit is not None else 150
+    if limit < 20:
+        raise HTTPException(status_code=422, detail="limit must be between 20 and 5000 for source sync")
+    selected = {source.strip().lower() for source in sources.split(",") if source.strip()}
+    if not selected or selected - {"yc", "hn", "dotai"}:
+        raise HTTPException(status_code=422, detail="sources must contain yc, hn, and/or dotai")
+    return _queue_background_operation(
+        background_tasks,
+        "direct_sync",
+        run_direct_sync,
+        sources,
+        limit,
+        skip_existing,
+        use_browser,
+    )
 
 
 @router.post("/enrich-db")
 async def start_db_enrichment(
     background_tasks: BackgroundTasks,
     source_ats: str = Query("all"),
-    limit: int = Query(500, ge=1, le=5000),
+    limit: int = Query(500, ge=0, le=5000),
     only_missing: bool = Query(False),
-    scrape_jobs: bool = Query(True),
-    only_unchecked: bool = Query(True),
     use_browser: bool = Query(False),
+    letter: str = Query("auto"),
 ) -> dict[str, Any]:
-    if sync_state["running"]:
-        return {"status": "already_running", "state": dict(sync_state)}
-    sync_state.update({
-        "running": True,
-        "stage": "queued",
-        "domains_found": 0,
-        "pages_found": 0,
-        "jobs_saved": 0,
-        "error": None,
-    })
-    background_tasks.add_task(
-        _run_db_enrichment,
+    selected_letter = _validated_letter(letter)
+    return _queue_background_operation(
+        background_tasks,
+        "career_discovery",
+        _run_career_discovery,
         source_ats.strip() or "all",
         limit,
-        only_missing,
-        scrape_jobs,
-        only_unchecked,
         use_browser,
+        selected_letter,
+        only_missing,
     )
-    return {"status": "started"}
+
+
+@router.get("/cursor")
+def get_direct_cursor() -> dict[str, Any]:
+    _init_database()
+    with sqlite3.connect(DB_PATH) as conn:
+        next_letter = _get_next_letter(conn)
+        letter_counts = _letter_counts(conn)
+    return {
+        "active_letter": (
+            sync_state["active_letter"]
+            if sync_state["running"]
+            and sync_state["operation"] in {"career_discovery", "career_sync"}
+            else None
+        ),
+        "next_letter": next_letter,
+        "letter_counts": letter_counts,
+    }
+
+
+@router.post("/cursor")
+def set_direct_cursor(letter: str = Query(...)) -> dict[str, Any]:
+    if sync_state["running"]:
+        raise HTTPException(
+            status_code=409,
+            detail="The Direct Careers cursor cannot be changed while an operation is running",
+        )
+    selected_letter = _validated_letter(letter)
+    if selected_letter == "auto":
+        raise HTTPException(status_code=422, detail="letter must be A-Z or '0-9'")
+    _init_database()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO direct_sync_state (key, value)
+            VALUES ('next_letter', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (selected_letter,),
+        )
+        letter_counts = _letter_counts(conn)
+    return {
+        "active_letter": None,
+        "next_letter": selected_letter,
+        "letter_counts": letter_counts,
+    }
 
 
 @router.get("/status")
 def get_direct_status() -> dict[str, Any]:
     _init_database()
+    checked_total, total_companies, remaining = _company_check_progress()
     with sqlite3.connect(DB_PATH) as conn:
-        total, checked = conn.execute(
-            """
-            SELECT COUNT(*),
-                SUM(CASE WHEN COALESCE(career_checked_at, '') <> '' THEN 1 ELSE 0 END)
-            FROM companies
-            """
-        ).fetchone()
+        next_letter = _get_next_letter(conn)
+        letter_counts = _letter_counts(conn)
     return {
         **sync_state,
-        "companies_total": total or 0,
-        "companies_checked": checked or 0,
+        "checked_total": checked_total,
+        "total_companies": total_companies,
+        "remaining": remaining,
+        "companies_total": total_companies,
+        "companies_checked": checked_total,
+        "career_type_counts": _career_type_counts(),
+        "active_letter": (
+            sync_state["active_letter"]
+            if sync_state["running"]
+            and sync_state["operation"] in {"career_discovery", "career_sync"}
+            else None
+        ),
+        "next_letter": next_letter,
+        "letter_counts": letter_counts,
     }
+
+
+@router.post("/stop")
+def stop_direct_career_operation() -> dict[str, Any]:
+    if (
+        not sync_state["running"]
+        or sync_state["operation"] not in {"career_discovery", "career_sync"}
+    ):
+        return {"status": "not_running"}
+    sync_state["stop_requested"] = True
+    sync_state["stage"] = "stopping after current batch"
+    return {"status": "stopping"}
 
 
 @router.post("/auto")
@@ -2275,15 +3572,11 @@ async def set_auto_discovery(
     enabled: bool,
     interval_hours: int = Query(12, ge=1, le=168),
 ) -> dict[str, Any]:
-    global _auto_task
     sync_state["interval_hours"] = interval_hours
+    sync_state["auto_enabled"] = False
+    await _stop_auto_task()
     if enabled:
-        sync_state["auto_enabled"] = True
-        if _auto_task is None or _auto_task.done():
-            _auto_task = asyncio.create_task(_auto_discovery_loop())
-    else:
-        sync_state["auto_enabled"] = False
-        await _stop_auto_task()
+        sync_state["stage"] = "career discovery is manual only"
     return dict(sync_state)
 
 

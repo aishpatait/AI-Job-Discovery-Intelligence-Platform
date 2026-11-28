@@ -9,6 +9,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Query
 
 from freehire_module import _experience_fields
+from sync_tracking import due_sources, mark_sources_synced
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "ats_finder.db"
@@ -21,6 +22,8 @@ sync_state: dict[str, Any] = {
     "stage": "idle",
     "fetched_jobs": 0,
     "saved_companies": 0,
+    "synced_sources": [],
+    "skipped_sources": [],
     "error": None,
 }
 
@@ -315,30 +318,46 @@ async def _run_sync(
     country: str,
     worldwide: bool,
     limit: int,
+    force: bool = False,
 ) -> None:
+    requested_sources = (
+        ["himalayas", "remotive"]
+        if source == "both"
+        else [source]
+    )
+    fetch_sources, skipped_sources = due_sources(
+        "job_boards", requested_sources, force=force
+    )
     sync_state.update({
         "running": True,
         "stage": "fetching",
         "fetched_jobs": 0,
         "saved_companies": 0,
+        "synced_sources": [],
+        "skipped_sources": skipped_sources,
         "error": None,
     })
     try:
+        if not fetch_sources:
+            sync_state["stage"] = "skipped (synced within 24 hours)"
+            return
         jobs: list[dict[str, Any]] = []
         async with httpx.AsyncClient(
             headers={"Accept": "application/json", "User-Agent": "ATSJobBoardsSync/1.0"},
             follow_redirects=True,
             timeout=30.0,
         ) as client:
-            if source in ("both", "himalayas"):
+            if "himalayas" in fetch_sources:
                 sync_state["stage"] = "fetching Himalayas"
                 jobs.extend(await _fetch_himalayas(client, q, country, worldwide, limit))
-            if source in ("both", "remotive"):
+            if "remotive" in fetch_sources:
                 sync_state["stage"] = "fetching Remotive"
                 jobs.extend(await _fetch_remotive(client, q, limit))
 
         sync_state["stage"] = "saving"
         sync_state["saved_companies"] = _save_jobs(jobs)
+        mark_sources_synced("job_boards", fetch_sources)
+        sync_state["synced_sources"] = fetch_sources
         sync_state["stage"] = "complete"
     except Exception as exc:
         sync_state["stage"] = "failed"
@@ -356,6 +375,7 @@ async def start_sync(
     country: str = Query("IN"),
     worldwide: bool = Query(True),
     limit: int = Query(100, ge=10, le=300),
+    force: bool = Query(False),
 ) -> dict[str, Any]:
     if sync_state["running"]:
         return {"status": "already_running", "state": dict(sync_state)}
@@ -366,7 +386,7 @@ async def start_sync(
         "saved_companies": 0,
         "error": None,
     })
-    background_tasks.add_task(_run_sync, source, q, country, worldwide, limit)
+    background_tasks.add_task(_run_sync, source, q, country, worldwide, limit, force)
     return {"status": "started"}
 
 

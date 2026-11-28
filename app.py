@@ -9,26 +9,24 @@ import os
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
-from direct_careers_module import router as direct_router
-from extra_sources_module import router as extra_router
-from freehire_module import router as freehire_router
-from job_boards_module import router as job_boards_router
+import direct_careers_module
+import extra_sources_module
+import freehire_module
+import job_boards_module
+from sync_tracking import due_sources, mark_sources_synced
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-app = FastAPI(title="Multi-ATS Company & Job Finder (Global + India)")
-app.include_router(freehire_router)
-app.include_router(extra_router)
-app.include_router(job_boards_router)
-app.include_router(direct_router)
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "ats_finder.db"
 WAYBACK_HEADERS = {
@@ -36,6 +34,54 @@ WAYBACK_HEADERS = {
     "User-Agent": "ATS-Project-Fetcher/1.0 (+https://github.com/local/ats-project)",
 }
 _logger = logging.getLogger(__name__)
+AUTO_FETCH_SOURCES = (
+    "Core ATS live sync",
+    "Extra Sources",
+    "Himalayas / Remotive",
+    "Freehire",
+    "Direct Careers",
+)
+auto_fetch_state: dict[str, Any] = {
+    "running": False,
+    "scheduled": True,
+    "enabled": True,
+    "cooldown_hours": 24,
+    "step": 0,
+    "total_steps": len(AUTO_FETCH_SOURCES),
+    "current_source": "",
+    "completed_sources": [],
+    "errors": [],
+    "last_run": "",
+    "stop_requested": False,
+}
+_auto_fetch_task: asyncio.Task | None = None
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global _auto_fetch_task
+    init_db()
+    direct_careers_module.ensure_direct_cursor()
+    _auto_fetch_task = asyncio.create_task(_startup_auto_fetch())
+    try:
+        yield
+    finally:
+        if _auto_fetch_task and not _auto_fetch_task.done():
+            _auto_fetch_task.cancel()
+            try:
+                await _auto_fetch_task
+            except asyncio.CancelledError:
+                pass
+
+
+app = FastAPI(
+    title="Multi-ATS Company & Job Finder (Global + India)",
+    lifespan=lifespan,
+)
+app.include_router(freehire_module.router)
+app.include_router(extra_sources_module.router)
+app.include_router(job_boards_module.router)
+app.include_router(direct_careers_module.router)
 
 IGNORED_SLUGS = {
     "embed", "users", "sessions", "assets", "robots.txt", "sitemap.xml",
@@ -113,9 +159,14 @@ INDIAN_ATS = ("keka", "zohorecruit", "kula", "darwinbox")
 crawl_state = {
     "running": False,
     "stage": "idle",
+    "operation": None,
     "tokens_found": 0,
     "verified_checked": 0,
     "active_companies": 0,
+    "companies_synced": 0,
+    "companies_failed": 0,
+    "skipped_recent": 0,
+    "skipped_dead": 0,
     "error": None,
 }
 
@@ -151,13 +202,14 @@ def _sqlite_experience_band(
 
 
 def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.create_function(
         "EXPERIENCE_BUCKET", 5, _sqlite_experience_bucket
     )
     conn.create_function("EXPERIENCE_BAND", 4, _sqlite_experience_band)
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
     return conn
 
 
@@ -172,7 +224,14 @@ def init_db() -> None:
                 board_url TEXT NOT NULL,
                 job_count INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
-                career_checked_at TEXT NOT NULL DEFAULT '',
+                career_url TEXT DEFAULT '',
+                career_type TEXT DEFAULT '',
+                detected_ats TEXT DEFAULT '',
+                career_checked_at TEXT DEFAULT '',
+                last_verified_at TEXT DEFAULT '',
+                last_job_sync_at TEXT DEFAULT '',
+                board_status TEXT DEFAULT 'active',
+                consecutive_failures INTEGER DEFAULT 0,
                 PRIMARY KEY (ats, token)
             );
             CREATE TABLE IF NOT EXISTS jobs (
@@ -190,32 +249,42 @@ def init_db() -> None:
                 exp_label TEXT NOT NULL DEFAULT 'Unspecified',
                 first_seen_at TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS direct_sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_companies_ats ON companies(ats);
             CREATE INDEX IF NOT EXISTS idx_jobs_ats_company ON jobs(ats, company_token);
             CREATE INDEX IF NOT EXISTS idx_jobs_title ON jobs(title);
             CREATE INDEX IF NOT EXISTS idx_jobs_location ON jobs(location);
             """
         )
-        company_columns = {row["name"] for row in conn.execute("PRAGMA table_info(companies)")}
-        if "career_url" not in company_columns:
-            try:
-                conn.execute("ALTER TABLE companies ADD COLUMN career_url TEXT DEFAULT ''")
-            except sqlite3.OperationalError:
-                if "career_url" not in {
-                    row["name"] for row in conn.execute("PRAGMA table_info(companies)")
-                }:
-                    raise
-        company_columns = {row["name"] for row in conn.execute("PRAGMA table_info(companies)")}
-        if "career_checked_at" not in company_columns:
-            try:
-                conn.execute(
-                    "ALTER TABLE companies ADD COLUMN career_checked_at TEXT NOT NULL DEFAULT ''"
-                )
-            except sqlite3.OperationalError:
-                if "career_checked_at" not in {
-                    row["name"] for row in conn.execute("PRAGMA table_info(companies)")
-                }:
-                    raise
+        company_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(companies)")
+        }
+        company_migrations = {
+            "career_url": "ALTER TABLE companies ADD COLUMN career_url TEXT DEFAULT ''",
+            "career_type": "ALTER TABLE companies ADD COLUMN career_type TEXT DEFAULT ''",
+            "detected_ats": "ALTER TABLE companies ADD COLUMN detected_ats TEXT DEFAULT ''",
+            "career_checked_at": "ALTER TABLE companies ADD COLUMN career_checked_at TEXT DEFAULT ''",
+            "last_verified_at": "ALTER TABLE companies ADD COLUMN last_verified_at TEXT DEFAULT ''",
+            "last_job_sync_at": "ALTER TABLE companies ADD COLUMN last_job_sync_at TEXT DEFAULT ''",
+            "board_status": "ALTER TABLE companies ADD COLUMN board_status TEXT DEFAULT 'active'",
+            "consecutive_failures": "ALTER TABLE companies ADD COLUMN consecutive_failures INTEGER DEFAULT 0",
+        }
+        for column, statement in company_migrations.items():
+            if column not in company_columns:
+                try:
+                    conn.execute(statement)
+                except sqlite3.OperationalError:
+                    if column not in {
+                        row["name"] for row in conn.execute("PRAGMA table_info(companies)")
+                    }:
+                        raise
         job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
         migrations = {
             "description": "ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT ''",
@@ -239,9 +308,310 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_jobs_first_seen_at ON jobs(first_seen_at)"
         )
+        conn.executemany(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+            (
+                ("auto_fetch_enabled", "true"),
+                ("auto_fetch_cooldown_hours", "24"),
+                ("auto_fetch_last_run", ""),
+                ("auto_fetch_cooldown_user_set", "false"),
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE app_settings SET value = '24'
+            WHERE key = 'auto_fetch_cooldown_hours' AND value = '6'
+                AND COALESCE(
+                    (SELECT value FROM app_settings WHERE key = 'auto_fetch_cooldown_user_set'),
+                    'false'
+                ) != 'true'
+            """
+        )
 
 
 init_db()
+
+
+def _app_settings() -> dict[str, str]:
+    with get_db() as conn:
+        return {
+            row["key"]: row["value"]
+            for row in conn.execute(
+                "SELECT key, value FROM app_settings"
+            ).fetchall()
+        }
+
+
+def _effective_auto_fetch_enabled(settings: dict[str, str]) -> bool:
+    if os.getenv("AUTO_FETCH_ON_STARTUP", "").strip().lower() == "false":
+        return False
+    return settings.get("auto_fetch_enabled", "true").strip().lower() == "true"
+
+
+def _recent_auto_fetch(last_run: str, cooldown_hours: int) -> bool:
+    if not last_run:
+        return False
+    try:
+        last_completed = datetime.fromisoformat(last_run.strip().replace("Z", "+00:00"))
+    except ValueError:
+        _logger.warning("Ignoring invalid auto-fetch timestamp %r", last_run)
+        return False
+    if last_completed.tzinfo is None:
+        last_completed = last_completed.replace(tzinfo=timezone.utc)
+    elapsed = datetime.now(timezone.utc) - last_completed.astimezone(timezone.utc)
+    return elapsed.total_seconds() < cooldown_hours * 3600
+
+
+async def _run_auto_fetch_step(
+    source_name: str,
+    callback: Any,
+    *args: Any,
+    source_state: dict[str, Any] | None = None,
+) -> bool:
+    while source_state and source_state.get("running"):
+        if auto_fetch_state["stop_requested"]:
+            return False
+        auto_fetch_state["current_source"] = f"{source_name} (waiting for manual sync)"
+        await asyncio.sleep(1)
+    if auto_fetch_state["stop_requested"]:
+        return False
+    auto_fetch_state["current_source"] = source_name
+    try:
+        await callback(*args)
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        error = f"{source_name}: {exc}"
+        if error not in auto_fetch_state["errors"]:
+            auto_fetch_state["errors"].append(error)
+        _logger.exception("Startup auto-fetch failed for %s", source_name)
+        return False
+
+
+def _record_auto_fetch_error(source_name: str, message: str) -> None:
+    error = f"{source_name}: {message}"
+    if error not in auto_fetch_state["errors"]:
+        auto_fetch_state["errors"].append(error)
+
+
+async def _run_auto_fetch_sources() -> None:
+    completed = False
+    auto_fetch_state.update({
+        "running": True,
+        "scheduled": False,
+        "step": 0,
+        "current_source": "",
+        "completed_sources": [],
+        "errors": [],
+        "stop_requested": False,
+    })
+    try:
+        steps = (
+            (
+                "Core ATS live sync",
+                run_live_job_sync,
+                (False, "all", 20000),
+            ),
+            ("Extra Sources", None, ()),
+            (
+                "Himalayas / Remotive",
+                job_boards_module._run_sync,
+                ("both", "", "IN", True, 100),
+            ),
+            (
+                "Freehire",
+                freehire_module._run_sync,
+                ("", "IN", False, 100),
+            ),
+            ("Direct Careers", None, ()),
+        )
+        for index, (source_name, callback, args) in enumerate(steps, start=1):
+            if auto_fetch_state["stop_requested"]:
+                break
+            auto_fetch_state["step"] = index
+            if callback:
+                source_state = (
+                    job_boards_module.sync_state
+                    if source_name == "Himalayas / Remotive"
+                    else freehire_module.sync_state
+                    if source_name == "Freehire"
+                    else crawl_state
+                    if source_name == "Core ATS live sync"
+                    else None
+                )
+                source_completed = await _run_auto_fetch_step(
+                    source_name,
+                    callback,
+                    *args,
+                    source_state=source_state,
+                )
+                state = crawl_state if source_name == "Core ATS live sync" else None
+                if state and state.get("error"):
+                    _record_auto_fetch_error(source_name, str(state["error"]))
+            elif source_name == "Extra Sources":
+                extra_sources = [
+                    ("ATS Scrapers", "ats_scrapers", extra_sources_module._ats_scrapers_search is not None),
+                    ("RemoteOK", "remoteok", True),
+                    ("Arbeitnow", "arbeitnow", True),
+                    ("JobSpy", "jobspy", extra_sources_module._jobspy_scrape_jobs is not None),
+                ]
+                for label, source, available in extra_sources:
+                    if auto_fetch_state["stop_requested"]:
+                        break
+                    if not available:
+                        continue
+                    await _run_auto_fetch_step(
+                        f"Extra Sources — {label}",
+                        extra_sources_module._run_sync,
+                        source,
+                        "naukri,linkedin,indeed",
+                        "AI Engineer",
+                        "India",
+                        72,
+                        False,
+                        50,
+                        source_state=extra_sources_module.sync_state,
+                    )
+                    error = extra_sources_module.sync_state.get("error")
+                    if error:
+                        _record_auto_fetch_error(f"Extra Sources — {label}", str(error))
+                if not auto_fetch_state["stop_requested"]:
+                    auto_fetch_state["completed_sources"].append(source_name)
+            elif source_name == "Direct Careers":
+                await _run_auto_fetch_step(
+                    "Direct Careers — live jobs",
+                    direct_careers_module._run_structured_sync,
+                    "all",
+                    5000,
+                    False,
+                    False,
+                    "all",
+                    False,
+                    source_state=direct_careers_module.sync_state,
+                )
+                sync_error = direct_careers_module.sync_state.get("error")
+                if sync_error:
+                    _record_auto_fetch_error(
+                        "Direct Careers — live jobs",
+                        str(sync_error),
+                    )
+                if not auto_fetch_state["stop_requested"]:
+                    auto_fetch_state["completed_sources"].append(source_name)
+            if source_name in {"Core ATS live sync", "Himalayas / Remotive", "Freehire"}:
+                module_state = (
+                    job_boards_module.sync_state
+                    if source_name == "Himalayas / Remotive"
+                    else freehire_module.sync_state
+                    if source_name == "Freehire"
+                    else None
+                )
+                if module_state and module_state.get("error"):
+                    _record_auto_fetch_error(source_name, str(module_state["error"]))
+            if (
+                source_name in {"Core ATS live sync", "Himalayas / Remotive", "Freehire"}
+                and source_completed
+            ):
+                auto_fetch_state["completed_sources"].append(source_name)
+        completed = True
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if completed:
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE app_settings SET value = CURRENT_TIMESTAMP WHERE key = 'auto_fetch_last_run'"
+                )
+                conn.commit()
+            auto_fetch_state["last_run"] = _app_settings().get("auto_fetch_last_run", "")
+        auto_fetch_state["running"] = False
+        auto_fetch_state["scheduled"] = False
+        auto_fetch_state["current_source"] = ""
+
+
+async def _startup_auto_fetch() -> None:
+    await asyncio.sleep(3)
+    settings = _app_settings()
+    try:
+        cooldown_hours = max(
+            1,
+            min(720, int(settings.get("auto_fetch_cooldown_hours", "24"))),
+        )
+    except ValueError:
+        cooldown_hours = 24
+        _logger.warning("Invalid auto-fetch cooldown; using 24 hours")
+    enabled = _effective_auto_fetch_enabled(settings)
+    auto_fetch_state.update({
+        "enabled": enabled,
+        "cooldown_hours": cooldown_hours,
+        "last_run": settings.get("auto_fetch_last_run", ""),
+        "scheduled": False,
+    })
+    if not enabled:
+        auto_fetch_state["current_source"] = "disabled"
+        return
+    if _recent_auto_fetch(auto_fetch_state["last_run"], cooldown_hours):
+        auto_fetch_state["current_source"] = "skipped (recent sync)"
+        return
+    await _run_auto_fetch_sources()
+
+
+@app.get("/api/auto-fetch/status")
+def get_auto_fetch_status() -> dict[str, Any]:
+    settings = _app_settings()
+    try:
+        cooldown_hours = max(
+            1,
+            min(720, int(settings.get("auto_fetch_cooldown_hours", "24"))),
+        )
+    except ValueError:
+        cooldown_hours = 24
+    return {
+        "running": auto_fetch_state["running"],
+        "enabled": _effective_auto_fetch_enabled(settings),
+        "cooldown_hours": cooldown_hours,
+        "step": auto_fetch_state["step"],
+        "total_steps": auto_fetch_state["total_steps"],
+        "current_source": auto_fetch_state["current_source"],
+        "completed_sources": list(auto_fetch_state["completed_sources"]),
+        "errors": list(auto_fetch_state["errors"]),
+        "last_run": settings.get("auto_fetch_last_run", ""),
+        "scheduled": auto_fetch_state["scheduled"],
+    }
+
+
+@app.post("/api/auto-fetch/stop")
+def stop_auto_fetch() -> dict[str, str]:
+    if not auto_fetch_state["running"]:
+        return {"status": "not_running"}
+    auto_fetch_state["stop_requested"] = True
+    return {"status": "stopping"}
+
+
+@app.post("/api/auto-fetch/config")
+def configure_auto_fetch(
+    enabled: bool = Query(...),
+    cooldown_hours: int = Query(24, ge=1, le=720),
+) -> dict[str, Any]:
+    with get_db() as conn:
+        conn.executemany(
+            """
+            INSERT INTO app_settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (
+                ("auto_fetch_enabled", "true" if enabled else "false"),
+                ("auto_fetch_cooldown_hours", str(cooldown_hours)),
+                ("auto_fetch_cooldown_user_set", "true"),
+            ),
+        )
+        conn.commit()
+    auto_fetch_state["enabled"] = (
+        enabled and os.getenv("AUTO_FETCH_ON_STARTUP", "").strip().lower() != "false"
+    )
+    auto_fetch_state["cooldown_hours"] = cooldown_hours
+    return get_auto_fetch_status()
 
 
 def extract_token(ats: str, raw_url: str) -> str | None:
@@ -497,8 +867,67 @@ def _html_title(text: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-async def verify_board(client: httpx.AsyncClient, sem: asyncio.Semaphore, ats: str, token: str) -> bool:
+def _record_company_health(
+    ats: str,
+    token: str,
+    *,
+    success: bool,
+    has_jobs: bool = False,
+    dead_404: bool = False,
+    live_sync: bool = False,
+) -> None:
+    if success:
+        status = "active" if has_jobs else "empty"
+        with get_db() as conn:
+            conn.execute(
+                """
+                UPDATE companies
+                SET last_verified_at = CURRENT_TIMESTAMP,
+                    last_job_sync_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE last_job_sync_at END,
+                    board_status = ?,
+                    consecutive_failures = 0
+                WHERE ats = ? AND token = ?
+                """,
+                (int(live_sync), status, ats, token),
+            )
+        return
+
+    status = "dead_404" if dead_404 else "error"
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE companies
+            SET last_verified_at = CURRENT_TIMESTAMP,
+                board_status = ?,
+                consecutive_failures = COALESCE(consecutive_failures, 0) + 1
+            WHERE ats = ? AND token = ?
+            """,
+            (status, ats, token),
+        )
+
+
+async def verify_board(
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+    ats: str,
+    token: str,
+    *,
+    live_sync: bool = False,
+) -> bool:
     async with sem:
+        response_statuses: list[int] = []
+        fetch_succeeded = False
+
+        class _ResponseTracker:
+            def __init__(self, wrapped: httpx.AsyncClient) -> None:
+                self._wrapped = wrapped
+
+            async def get(self, *args: Any, **kwargs: Any) -> httpx.Response:
+                response = await self._wrapped.get(*args, **kwargs)
+                response_statuses.append(response.status_code)
+                return response
+
+        client = _ResponseTracker(client)
         try:
             pretty = token.replace("-", " ").replace("_", " ").title()
             jobs: list[dict] = []
@@ -873,16 +1302,38 @@ async def verify_board(client: httpx.AsyncClient, sem: asyncio.Semaphore, ats: s
                 return False
 
             _save_company_and_jobs(ats, token, name, board, jobs)
+            fetch_succeeded = True
             crawl_state["active_companies"] += 1
             return True
         except Exception:
             crawl_state["verified_checked"] += 1
             return False
+        finally:
+            _record_company_health(
+                ats,
+                token,
+                success=fetch_succeeded,
+                has_jobs=bool(locals().get("jobs")),
+                dead_404=any(status in {404, 410} for status in response_statuses),
+                live_sync=live_sync,
+            )
 
 
 async def run_pipeline(ats_filter: str, source: str, limit: int, prefixes: str = "a-z", deep: bool = False) -> None:
     expanded_prefixes = _expand_prefixes(prefixes)
-    crawl_state.update({"running": True, "stage": "starting", "tokens_found": 0, "verified_checked": 0, "active_companies": 0, "error": None})
+    crawl_state.update({
+        "running": True,
+        "stage": "discovering new boards",
+        "operation": "board_discovery",
+        "tokens_found": 0,
+        "verified_checked": 0,
+        "active_companies": 0,
+        "companies_synced": 0,
+        "companies_failed": 0,
+        "skipped_recent": 0,
+        "skipped_dead": 0,
+        "error": None,
+    })
     if ats_filter == "all":
         selected = list(ATS_CONFIG.keys())
     elif ats_filter == "india":
@@ -928,9 +1379,130 @@ async def run_pipeline(ats_filter: str, source: str, limit: int, prefixes: str =
         crawl_state["running"] = False
 
 
+async def run_live_job_sync(
+    force: bool = False,
+    ats_filter: str = "all",
+    limit: int = 20000,
+) -> None:
+    if crawl_state["running"] and crawl_state["stage"] != "queued":
+        return
+    selected = (
+        list(ATS_CONFIG)
+        if ats_filter == "all"
+        else list(INDIAN_ATS)
+        if ats_filter == "india"
+        else [ats_filter]
+    )
+    placeholders = ", ".join("?" for _ in selected)
+    crawl_state.update({
+        "running": True,
+        "stage": "loading known boards for live sync",
+        "operation": "live_job_sync",
+        "tokens_found": 0,
+        "verified_checked": 0,
+        "active_companies": 0,
+        "companies_synced": 0,
+        "companies_failed": 0,
+        "skipped_recent": 0,
+        "skipped_dead": 0,
+        "error": None,
+    })
+    try:
+        with get_db() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ats, token,
+                    CASE WHEN datetime(COALESCE(last_job_sync_at, '')) >=
+                        datetime('now', '-24 hours') THEN 1 ELSE 0 END AS synced_recent,
+                    CASE WHEN (
+                        LOWER(COALESCE(board_status, 'active')) = 'dead_404'
+                        OR COALESCE(consecutive_failures, 0) >= 3
+                    ) AND (
+                        COALESCE(last_verified_at, '') = ''
+                        OR datetime(last_verified_at) >= datetime('now', '-14 days')
+                    ) THEN 1 ELSE 0 END AS dead_recent
+                FROM companies
+                WHERE LOWER(ats) IN ({placeholders})
+                ORDER BY LOWER(name), LOWER(ats), LOWER(token)
+                """,
+                [ats.lower() for ats in selected],
+            ).fetchall()
+
+        due: list[sqlite3.Row] = []
+        for row in rows:
+            if row["dead_recent"]:
+                crawl_state["skipped_dead"] += 1
+            elif row["synced_recent"] and not force:
+                crawl_state["skipped_recent"] += 1
+            else:
+                due.append(row)
+        due = due[:max(1, limit)]
+        crawl_state["tokens_found"] = len(rows)
+        crawl_state["stage"] = "syncing known ATS boards"
+
+        default_sem = asyncio.Semaphore(12)
+        slow_sem = asyncio.Semaphore(2)
+        if due:
+            async with httpx.AsyncClient(
+                headers={"User-Agent": "Mozilla/5.0 MultiATSFinder/3.0"},
+                follow_redirects=True,
+                timeout=20.0,
+            ) as http_client:
+                results = await asyncio.gather(
+                    *(
+                        verify_board(
+                            http_client,
+                            slow_sem if row["ats"].lower() == "workable" else default_sem,
+                            row["ats"].lower(),
+                            row["token"],
+                            live_sync=True,
+                        )
+                        for row in due
+                    ),
+                    return_exceptions=True,
+                )
+        else:
+            results = []
+        for result in results:
+            if isinstance(result, BaseException):
+                crawl_state["companies_failed"] += 1
+                _logger.error("Live ATS board sync failed: %s", result)
+            elif result:
+                crawl_state["companies_synced"] += 1
+            else:
+                crawl_state["companies_failed"] += 1
+        crawl_state["stage"] = "done"
+    except Exception as exc:
+        crawl_state["stage"] = "error"
+        crawl_state["error"] = str(exc)
+    finally:
+        crawl_state["running"] = False
+
+
 @app.get("/")
 def serve_ui():
     return FileResponse(BASE_DIR / "index.html")
+
+
+@app.post("/api/sync")
+async def start_live_job_sync(
+    background_tasks: BackgroundTasks,
+    ats: str = Query(
+        "all",
+        pattern="^(all|india|greenhouse|ashby|lever|smartrecruiters|workable|recruitee|pinpoint|bamboohr|breezy|teamtailor|keka|zohorecruit|kula|darwinbox)$",
+    ),
+    limit: int = Query(3000, ge=1, le=20000),
+    force: bool = Query(False),
+) -> dict[str, Any]:
+    if crawl_state["running"]:
+        return {"status": "already_running", "state": crawl_state}
+    crawl_state.update({
+        "running": True,
+        "stage": "queued for live job sync",
+        "error": None,
+    })
+    background_tasks.add_task(run_live_job_sync, force, ats, limit)
+    return {"status": "started"}
 
 
 @app.post("/api/discover")
@@ -1105,7 +1677,7 @@ def _job_filters_sql(
     role_filters = []
     should_exclude_non_engineering = False
     selected_roles = [value.lower() for value in _parse_multi(role)]
-    if "all_roles" not in selected_roles:
+    if "all_roles" not in selected_roles and "all" not in selected_roles:
         for selected_role in selected_roles:
             keywords = ROLE_PRESETS.get(selected_role)
             if selected_role == "target_all":
@@ -1417,12 +1989,16 @@ def search_jobs(
     location: str = "",
     role: str = "all",
     exp: str = "all",
-    limit: int = Query(300, ge=1, le=2000),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    page: int | None = Query(None, ge=1),
     remote_type: str = "all",
     exclude_loc: str = "",
     applied_status: str = "all",
     freshness: str = Query("all", pattern="^(all|24h|3d|7d)$"),
 ):
+    if page is not None and offset == 0:
+        offset = (page - 1) * limit
     clause, extra = _ats_clause(ats)
     job_filter_sql, job_filter_params = _job_filters_sql(
         role,
@@ -1433,11 +2009,22 @@ def search_jobs(
         exp=exp,
         freshness=freshness,
     )
-    sql = f"SELECT id, ats, company_name, title, location, absolute_url, updated_at, description, exp_min, exp_max, exp_label, first_seen_at, COALESCE(applied_status, 'not_applied') AS applied_status FROM jobs WHERE title LIKE ? {clause}{job_filter_sql} ORDER BY updated_at DESC LIMIT ?"
+    filtered_sql = (
+        "SELECT id, ats, company_name, title, location, absolute_url, updated_at, "
+        "description, exp_min, exp_max, exp_label, first_seen_at, "
+        "COALESCE(applied_status, 'not_applied') AS applied_status "
+        f"FROM jobs WHERE title LIKE ? {clause}{job_filter_sql}"
+    )
+    query_params = [f"%{q}%", *extra, *job_filter_params]
     with get_db() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM ({filtered_sql}) AS filtered_jobs",
+            query_params,
+        ).fetchone()[0]
         rows = conn.execute(
-            sql,
-            [f"%{q}%", *extra, *job_filter_params, limit],
+            f"SELECT * FROM ({filtered_sql}) AS filtered_jobs "
+            "ORDER BY updated_at DESC, first_seen_at DESC, id DESC LIMIT ? OFFSET ?",
+            [*query_params, limit, offset],
         ).fetchall()
     results = []
     for r in rows:
@@ -1446,15 +2033,17 @@ def search_jobs(
         exp_min = d.pop("exp_min", None)
         exp_max = d.pop("exp_max", None)
         stored_exp_label = d.pop("exp_label", "")
-        if not _matches_exp(
-            d["title"], exp, description, exp_min, exp_max, stored_exp_label
-        ):
-            continue
         d["exp_label"] = _exp_label(
             d["title"], description, exp_min, exp_max, stored_exp_label
         )
         results.append(d)
-    return results
+    return {
+        "jobs": results,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "page": (offset // limit) + 1,
+    }
 
 
 @app.post("/api/jobs/status")
